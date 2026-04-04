@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.poetry]
 name = "vulvul-gh-trivy-scanner"
-version = "1.0.0"
+version = "0.2.0"
 description = "A script for scanning Docker container packages and vulnerabilities."
 authors = [ "stellavoid.org@gmail.com",]
 readme = "README.md"
