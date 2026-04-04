@@ -2,8 +2,10 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from vulvul_gh_trivy_scanner import main_portable
-from vulvul_gh_trivy_scanner.models_repo import GHRepository
+from vulvul_gh_trivy_scanner.models_repo import BranchActivityConfig, GHRepository
 from vulvul_gh_trivy_scanner.models_vuln import Package, Vul
 
 
@@ -42,7 +44,6 @@ def test_main_portable_outputs_csv(monkeypatch, tmp_path: Path, capsys):
 
     out_dir = tmp_path / "out_base"
     results_dir = out_dir / "results"
-    # 事前にゴミを置き、クリアされることを確認する（results配下のみクリア）
     results_dir.mkdir(parents=True, exist_ok=True)
     junk = results_dir / "old.txt"
     junk.write_text("old", encoding="utf-8")
@@ -141,6 +142,8 @@ def test_load_repos_with_tokens(monkeypatch, tmp_path: Path):
     assert repo2.repo == "repo2"
     assert repo2.token == "repo-secret"
     assert repo2.token_env_name == "REPO_TOKEN"
+    assert repo1.all_branches is True
+    assert repo2.all_branches is True
 
 
 def test_repo_token_overrides_org(monkeypatch, tmp_path: Path, capsys):
@@ -159,7 +162,6 @@ def test_repo_token_overrides_org(monkeypatch, tmp_path: Path, capsys):
         encoding="utf-8",
     )
     monkeypatch.setenv("REPO_TOKEN", "repo-secret")
-    # org token intentionally missing to ensure no fallback
 
     repos = main_portable.load_repos_from_json(config_path)
     repo = repos[0]
@@ -167,3 +169,181 @@ def test_repo_token_overrides_org(monkeypatch, tmp_path: Path, capsys):
     assert repo.token_env_name == "REPO_TOKEN"
     captured = capsys.readouterr()
     assert "ORG_TOKEN" not in captured.err
+
+
+def test_branch_config_parsing(monkeypatch, tmp_path: Path):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "all_branches": False,
+                        "branch_regexes": ["feature/.*"],
+                        "scan_default_branch": False,
+                        "repos": [
+                            {"repo_name": "repo1", "all_branches": False, "branch_regexes": ["hotfix/.*"]},
+                            "repo2",
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repos = main_portable.load_repos_from_json(config_path)
+    repo1, repo2 = repos
+    assert repo1.all_branches is False
+    assert repo1.branch_regexes == ["hotfix/.*"]
+    assert repo1.scan_default_branch is False
+    assert repo2.all_branches is False
+    assert repo2.branch_regexes == ["feature/.*"]
+    assert repo2.scan_default_branch is False
+
+
+def test_branch_activity_config_parsing_and_inheritance(tmp_path: Path):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "branch_activity": {"past_days": 30},
+                        "repos": [
+                            "repo1",
+                            {
+                                "repo_name": "repo2",
+                                "branch_activity": {
+                                    "since": "20260401T000000",
+                                    "until": "20260407T235959",
+                                },
+                            },
+                            {
+                                "repo_name": "repo3",
+                                "branch_activity": None,
+                            },
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    repo1, repo2, repo3 = main_portable.load_repos_from_json(config_path)
+
+    assert repo1.branch_activity == BranchActivityConfig(past_days=30)
+    assert repo2.branch_activity == BranchActivityConfig(
+        since="20260401T000000",
+        until="20260407T235959",
+    )
+    assert repo3.branch_activity is None
+
+
+@pytest.mark.parametrize(
+    ("branch_activity", "expected"),
+    [
+        ({"since": "20260401T000000"}, BranchActivityConfig(since="20260401T000000")),
+        ({"until": "20260407T235959"}, BranchActivityConfig(until="20260407T235959")),
+    ],
+)
+def test_branch_activity_accepts_open_ended_range_modes(
+    tmp_path: Path,
+    branch_activity: dict,
+    expected: BranchActivityConfig,
+):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "repos": [
+                            {
+                                "repo_name": "repo1",
+                                "branch_activity": branch_activity,
+                            }
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (repo,) = main_portable.load_repos_from_json(config_path)
+
+    assert repo.branch_activity == expected
+
+
+@pytest.mark.parametrize(
+    "branch_activity",
+    [
+        {"past_days": 0},
+        {"past_days": "7"},
+        {"since": "2026-04-01T000000"},
+        {"until": "20260401"},
+        {"past_days": 7, "since": "20260401T000000"},
+        {"past_days": 7, "until": "20260407T235959"},
+        {},
+        {"unknown_key": "value"},
+    ],
+)
+def test_branch_activity_validation_errors(tmp_path: Path, branch_activity: dict):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "repos": [
+                            {
+                                "repo_name": "repo1",
+                                "branch_activity": branch_activity,
+                            }
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError):
+        main_portable.load_repos_from_json(config_path)
+
+
+@pytest.mark.parametrize("branch_activity", ["past-7", 7, [], True])
+def test_branch_activity_must_be_object_or_null(tmp_path: Path, branch_activity: object):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "repos": [
+                            {
+                                "repo_name": "repo1",
+                                "branch_activity": branch_activity,
+                            }
+                        ]
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError):
+        main_portable.load_repos_from_json(config_path)
+
+
+def test_branch_regex_required_when_all_branches_false(tmp_path: Path):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps({"repos": {"alice": {"all_branches": False, "repos": ["repo1"]}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        main_portable.load_repos_from_json(config_path)

@@ -1,6 +1,6 @@
 # vulvul-gh-trivy-scanner
 
-GitHub上の複数リポをTrivyでスキャンし、全パッケージ/脆弱性をCSVにまとめるツールです。ローカル実行とGitHub Actions実行を想定しています。
+GitHub上の複数リポをTrivyでスキャンし、全パッケージと脆弱性をCSVにまとめるツールです。ローカル実行とGitHub Actions実行を想定しています。
 
 - ドキュメント: 詳細は `doc/jp/` を参照（API、ロジック概要、運用メモ）。
 - パッケージ: `src/vulvul_gh_trivy_scanner/`
@@ -17,7 +17,7 @@ vulvul-scan \
 
 ## リポ構成
 - `src/vulvul_gh_trivy_scanner/` : 実装（DTO、Trivyラッパ、GitHubアクセス、CLIエントリ）
-- `config/repos.json` : スキャン対象リポ一覧（owner → [repo, ...]）
+- `config/repos.json` : スキャン対象リポ一覧（owner -> [repo, ...]）
 - `doc/` : 利用方法、API、ロジック、運用メモ
 - `test/unit/` : ユニットテスト
 - デフォルト出力先: `./results`（git管理外）
@@ -25,6 +25,23 @@ vulvul-scan \
 ## 出力
 - `packages.csv` : owner, repo, branch, commit_hash, package, version
 - `vuls.csv` : owner, repo, branch, commit_hash, file_path, vulnerability, package, version, fixed_version
+
+## ブランチ選定
+- `all_branches=true` の場合、全 remote branch が名前条件の候補になります。
+- `all_branches=false` の場合、`branch_regexes` に一致した branch だけが名前条件の候補になります。
+- `branch_activity` を指定すると、branch の履歴上に期間内 commit が 1 つ以上ある branch だけが activity 条件を満たします。
+- `scan_default_branch=true` の場合、default branch は `branch_regexes` と `branch_activity` を無視して必ずスキャンされます。
+
+`branch_activity` の指定方法:
+- 相対期間: `{ "past_days": 14 }`
+- 絶対期間: `{ "since": "20260401T000000", "until": "20260407T235959" }`
+  - `since` のみ、`until` のみの open-ended 指定も可能
+
+補足:
+- 判定には Git の `committerdate` を使います。
+- `since` と `until` は実行環境のローカルタイムゾーンで解釈します。
+- この機能は不要な branch の checkout と Trivy 実行を減らしますが、最初の `git clone` 自体は高速化しません。
+- remote branch metadata を安全に取得できない場合は `main` にフォールバックせず、その repo を failed 扱いにします。
 
 ## ライセンス
 同梱の LICENSE を参照。

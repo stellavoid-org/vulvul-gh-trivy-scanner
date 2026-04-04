@@ -4,14 +4,14 @@
 Poetryのコンソールスクリプト設定で提供されるエントリ。内部で `vulvul_gh_trivy_scanner.main_portable.main` を呼び出します。
 
 ### 引数
-- `--repos` (必須): リポ一覧JSONへのパス（owner→reposマップ）
+- `--repos` (必須): リポ一覧JSONへのパス（owner -> [repo, ...]）
 - `--out` (省略可, default カレントディレクトリ): ベース出力ディレクトリ。`<out>/results` をクリアして利用。
 - `--gh-parallelism` (省略可, default 4): 権限確認とcloneの並列度。
 - `--trivy-parallelism` (省略可, default 2): リポ単位スキャンの並列度（リポ内ブランチは逐次）。
 - `--clear-work-dir` (flag): 各リポ処理後に作業ツリーを削除。
 
 ### 設定ファイル (`repos.json`)
-トークンは環境変数名で指定（リポトークンがorgトークンより優先。環境変数が空でもフォールバックしない）。
+トークンは環境変数名で指定します。repo token が org token より優先され、環境変数が未設定でもフォールバックはしません。
 
 ```bash
 export ORG_TOKEN="org-pat"
@@ -22,16 +22,62 @@ export REPO_TOKEN="repo-pat"
 {
   "repos": {
     "owner_name": {
-      "org_token_name": "ORG_TOKEN",     // optional
+      "org_token_name": "ORG_TOKEN",
+      "all_branches": false,
+      "branch_regexes": ["feature/.*"],
+      "scan_default_branch": true,
+      "branch_activity": {
+        "past_days": 14
+      },
       "repos": [
         "public_repo",
-        { "repo_name": "private_repo", "repo_token_name": "REPO_TOKEN" } // optional
+        {
+          "repo_name": "private_repo",
+          "repo_token_name": "REPO_TOKEN",
+          "branch_activity": {
+            "since": "20260401T000000",
+            "until": "20260407T235959"
+          }
+        },
+        {
+          "repo_name": "repo_without_activity_filter",
+          "branch_activity": null
+        }
       ]
     }
   }
 }
 ```
-レガシー形式（`"owner": ["repo1", ...]`）も受け付ける。
+レガシー形式（`"owner": ["repo1", ...]`）も受け付けます。
+
+トークンなしの場合: RESTは叩かず `git ls-remote` で存在と権限を確認します。クレデンシャルヘルパーやSSHでアクセス可能ならそのままcloneされ、権限が無ければstderrを出しつつ該当リポをスキップします。
+
+### ブランチ選定設定
+- `all_branches=true`: 全 remote branch が名前条件の候補
+- `all_branches=false`: `branch_regexes` に一致した branch だけが名前条件の候補
+- `scan_default_branch=true`: default branch を、名前条件と activity 条件を無視して必ず含める
+
+`branch_activity` は次の 2 モードをサポートします。
+- 相対期間: `{ "past_days": 14 }`
+- 絶対期間: `{ "since": "20260401T000000", "until": "20260407T235959" }`
+  - `since` のみ、`until` のみの open-ended 指定も可能
+
+ルール:
+- `branch_activity` は省略または `null` を許可する
+- `past_days` は正の整数でなければならない
+- `since` と `until` は `YYYYMMDDTHHMMSS` 形式でなければならない
+- 絶対期間モードでは `since` と `until` の少なくとも一方が必要
+- `past_days` と `since` / `until` は同時指定できない
+- `since` と `until` は実行環境のローカルタイムゾーンで解釈する
+- 比較境界は inclusive
+- activity 判定には Git の `committerdate` を使う
+- branch の履歴上、期間内 commit が 1 つ以上あれば activity 条件を満たす
+
+継承:
+- owner-level の `branch_activity` は、repo-level で `branch_activity` を指定しない限り継承される
+- repo-level の `branch_activity: null` は owner-level の activity filter を無効化する
+- repo-level の `branch_activity` object は owner-level object を丸ごと置き換える
+- object の deep merge はしない
 
 ### 出力ファイル
 - `packages.csv`: `owner,repo,branch,commit_hash,package,version`
@@ -49,7 +95,7 @@ vulvul-scan \
 
 ## Pythonモジュール
 - `vulvul_gh_trivy_scanner.get_vuls.get_vuls(repos, gh_parallelism, trivy_parallelism, out_root, clear_work_dir)`
-  - GHRepositoryのリストを受け取り、成功リポ/失敗リポを返す。
+  - GHRepositoryのリストを受け取り、成功リポ/失敗リポを返す
 - DTO: `models_repo.GHRepository`, `models_vuln.Package`, `models_vuln.Vul`
 - 実行ラッパ: `trivy_runner.run_trivy_fs(target_dir, output_json)`
 - GitHubアクセス: `api.GHAccessWithThrottling`（権限確認とcloneの並列制御フック）

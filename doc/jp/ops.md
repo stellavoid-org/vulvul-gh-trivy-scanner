@@ -1,19 +1,26 @@
 # 運用メモ
 
 ## パフォーマンス
-- `--gh-parallelism` で clone/権限確認の並列度を制御。
-- `--trivy-parallelism` でリポ間スキャンの並列度を制御（ブランチ内は逐次）。
-- ブランチ数が多いリポは時間がかかるため、必要に応じて対象ブランチを絞る拡張を検討。
+- `--gh-parallelism` で clone と権限確認の並列度を制御する
+- `--trivy-parallelism` でリポ間スキャンの並列度を制御する（リポ内 branch は逐次）
+- `branch_activity` を使うと、branch 数が多いリポでも不要な branch の checkout と Trivy 実行を減らせる
+- ただし `branch_activity` は clone 後の branch 作業を減らす機能であり、最初の `git clone` 自体は高速化しない
 
 ## ディスク使用
-- `--clear-work-dir` で処理後に clone ディレクトリを削除。`<out>/results` は毎回クリーンアップ済み（デフォルト base はカレントディレクトリ）。
+- `--clear-work-dir` で処理後に clone ディレクトリを削除する
+- `<out>/results` は毎回クリーンアップされる（デフォルト base はカレントディレクトリ）
 
 ## ログ
-- Trivy標準ログが多い場合は、将来的に `trivy_runner` へ `--quiet` や `--scanners vuln` などを渡す拡張が可能。
-- 権限/clone/checkout失敗時はリポを failed として扱い、標準出力に警告を出す。
+- Trivy標準ログが多い場合は、将来的に `trivy_runner` へ `--quiet` などを渡す拡張が可能
+- 権限、clone、checkout 失敗時はリポを failed として扱い、警告を出す
 
 ## トラブルシュート
-- `index.lock` 競合: ブランチ逐次処理で回避済み。残る場合は手動で `.git/index.lock` を削除。
-- `repository not found`: `repos.json` のスペルや権限（トークン）を確認。
-- トークン利用時の権限エラー: GitHub は 401 (`Bad credentials`), 403 (`Resource not accessible by personal access token`), 404 (`Not Found`/非公開) を返す場合がある。`ERROR` ログを出しつつ他リポは継続。
-- Trivy 未インストール: 実行前に `trivy` コマンドが利用可能か確認。
+- `index.lock` 競合: branch 逐次処理で回避済み。残る場合は `.git/index.lock` を手動削除する
+- `repository not found`: `repos.json` の名前や権限を確認する
+- 権限エラーの扱い:
+  - トークンなし: `git ls-remote --heads` で確認し、失敗した repo はスキップする
+  - トークンあり: `/repos/{owner}/{repo}` を API で確認し、失敗した repo はスキップする
+- Trivy 未インストール: 実行前に `trivy` コマンドが利用可能か確認する
+- branch activity 判定は push 時刻ではなく Git の `committerdate` を使う。期待と違う結果が出たら、HEAD だけでなく到達可能な履歴全体を確認する
+- `scan_default_branch=true` は default branch を必ず含める。default branch も activity filter に従わせたい場合は `scan_default_branch=false` にする
+- remote branch metadata を安全に取得できない場合は `main` へフォールバックせず、その repo を failed 扱いにする。設定した filter を無視した誤スキャンを避けるため。
