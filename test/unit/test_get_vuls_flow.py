@@ -1,9 +1,17 @@
 import json
 from pathlib import Path
-import time
 
 from vulvul_gh_trivy_scanner.get_vuls import get_vuls
-from vulvul_gh_trivy_scanner.models_repo import GHRepository
+from vulvul_gh_trivy_scanner.models_repo import BranchActivityConfig, GHRepository
+
+
+MAIN_SHA = "1" * 40
+FEATURE_A_SHA = "a" * 40
+FEATURE_B_HEAD_SHA = "b" * 40
+FEATURE_B_ACTIVE_SHA = "c" * 40
+FEATURE_C_SHA = "d" * 40
+BASE_SHA = "e" * 40
+RELEASE_SHA = "f" * 40
 
 
 class _StubGHAccess:
@@ -49,7 +57,32 @@ def _write_sample_trivy_json(path: Path):
     path.write_text(json.dumps(sample), encoding="utf-8")
 
 
-def test_get_vuls_flow(monkeypatch, tmp_path: Path):
+def _for_each_ref_output(branch_heads: list[tuple[str, str]], default_branch: str = "main") -> str:
+    head_map = dict(branch_heads)
+    lines = [
+        f"refs/remotes/origin/HEAD\torigin\t{head_map[default_branch]}\trefs/remotes/origin/{default_branch}"
+    ]
+    for name, sha in branch_heads:
+        lines.append(f"refs/remotes/origin/{name}\torigin/{name}\t{sha}\t")
+    return "\n".join(lines) + "\n"
+
+
+def _rev_list_output(rows: list[tuple[int, str, list[str]]]) -> str:
+    lines = []
+    for ts, sha, parents in rows:
+        parent_text = f" {' '.join(parents)}" if parents else ""
+        lines.append(f"{ts} {sha}{parent_text}")
+    return "\n".join(lines) + "\n"
+
+
+def _activity_window() -> BranchActivityConfig:
+    return BranchActivityConfig(
+        since="20251205T180000",
+        until="20251205T210000",
+    )
+
+
+def test_get_vuls_flow_without_activity_filter(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
     def fake_run_trivy_fs(target_dir: Path, output_json: Path):
@@ -57,20 +90,24 @@ def test_get_vuls_flow(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
 
-    # mock git checkout, branch -r, and rev-parse
     git_calls = []
     check_output_calls = []
 
     def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
         git_calls.append(cmd)
-        if "rev-parse" in cmd:
-            return type("R", (), {"stdout": "abc123\n"})()
         return type("R", (), {"stdout": ""})()
 
     def fake_check_output(cmd, text=False, env=None, timeout=None):
         check_output_calls.append(cmd)
-        if "branch" in cmd:
-            return "  origin/main\n  origin/feature\n  origin/HEAD -> origin/main\n"
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("main", MAIN_SHA),
+                    ("feature", FEATURE_A_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
         if "rev-parse" in cmd:
             return "abc123\n"
         return ""
@@ -98,34 +135,17 @@ def test_get_vuls_flow(monkeypatch, tmp_path: Path):
         assert repo.out_dir == tmp_path / "repos" / f"{repo.owner}__{repo.repo}"
         assert (repo.out_dir / "main_trivy.json").exists()
         assert (repo.out_dir / "feature_trivy.json").exists()
-        assert repo.packages and repo.vulnerabilities
-        assert repo.work_dir is None  # cleared when clear_work_dir=True
-        assert len(repo.packages) == 2  # two branches
-        assert len(repo.vulnerabilities) == 2
-        # branch info propagated
-        branches = {p.branch for p in repo.packages}
-        assert branches == {"main", "feature"}
-        assert all(v.branch in {"main", "feature"} for v in repo.vulnerabilities)
+        assert repo.work_dir is None
+        assert [p.branch for p in repo.packages] == ["main", "feature"]
         assert all(p.commit_hash == "abc123" for p in repo.packages)
         assert all(v.commit_hash == "abc123" for v in repo.vulnerabilities)
 
-    # checkout was invoked per branch and remote branches fetched
-    assert any("branch" in cmd for cmd in check_output_calls)
+    assert any("for-each-ref" in cmd for cmd in check_output_calls)
+    assert not any("rev-list" in cmd for cmd in check_output_calls)
     assert len([c for c in git_calls if "checkout" in c]) == 4
 
 
-def test_branch_regex_filters(monkeypatch, tmp_path: Path):
-    class _StubGHAccess:
-        def __init__(self, *_, **__):
-            pass
-
-        async def get_permissions(self, repo: GHRepository):
-            repo.mark_accessible()
-
-        async def clone(self, repo: GHRepository, base_work_dir: Path):
-            repo.work_dir = base_work_dir / f"{repo.owner}__{repo.repo}"
-            repo.work_dir.mkdir(parents=True, exist_ok=True)
-
+def test_branch_regex_filters_without_activity_filter(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
     def fake_run_trivy_fs(target_dir: Path, output_json: Path):
@@ -134,10 +154,16 @@ def test_branch_regex_filters(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
 
     def fake_check_output(cmd, text=False, env=None, timeout=None):
-        if "symbolic-ref" in cmd:
-            return "refs/remotes/origin/main\n"
-        if "branch" in cmd:
-            return "  origin/main\n  origin/feature/X\n  origin/hotfix/1\n"
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("main", MAIN_SHA),
+                    ("feature/X", FEATURE_A_SHA),
+                    ("hotfix/1", FEATURE_C_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
         if "rev-parse" in cmd:
             return "abc123\n"
         return ""
@@ -166,13 +192,362 @@ def test_branch_regex_filters(monkeypatch, tmp_path: Path):
 
     assert failed == []
     assert len(success) == 1
-    scanned_branches = {p.branch for p in success[0].packages}
-    # default branch main should be included once, feature/X matched, hotfix excluded
-    assert scanned_branches == {"main", "feature/X"}
+    scanned_branches = [p.branch for p in success[0].packages]
+    assert scanned_branches == ["main", "feature/X"]
+    assert scanned_branches.count("main") == 1
+    assert (success[0].out_dir / "feature__X_trivy.json").exists()
+    assert not (success[0].out_dir / "feature/X_trivy.json").exists()
+
+
+def test_branch_activity_filters_with_history_reachability(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("main", MAIN_SHA),
+                    ("feature/A", FEATURE_A_SHA),
+                    ("feature/B", FEATURE_B_HEAD_SHA),
+                    ("feature/C", FEATURE_C_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764941400, FEATURE_C_SHA, [MAIN_SHA]),
+                    (1764939889, FEATURE_B_HEAD_SHA, [FEATURE_B_ACTIVE_SHA]),
+                    (1764936000, FEATURE_B_ACTIVE_SHA, [MAIN_SHA]),
+                    (1764927000, FEATURE_A_SHA, [MAIN_SHA]),
+                    (1764919943, MAIN_SHA, [BASE_SHA]),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=False,
+        branch_regexes=["feature/.*"],
+        scan_default_branch=False,
+        branch_activity=_activity_window(),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["feature/A", "feature/B"]
+
+
+def test_scan_default_branch_bypasses_name_and_activity_filters(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("main", MAIN_SHA),
+                    ("feature/A", FEATURE_A_SHA),
+                    ("release/1", RELEASE_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764941400, RELEASE_SHA, [MAIN_SHA]),
+                    (1764927000, FEATURE_A_SHA, [MAIN_SHA]),
+                    (1764919943, MAIN_SHA, [BASE_SHA]),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=False,
+        branch_regexes=["release/.*"],
+        scan_default_branch=True,
+        branch_activity=_activity_window(),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["main"]
+
+
+def test_scan_default_branch_does_not_duplicate_default_when_normally_selected(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("feature/A", FEATURE_A_SHA),
+                    ("main", MAIN_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764927000, FEATURE_A_SHA, [MAIN_SHA]),
+                    (1764919943, MAIN_SHA, [BASE_SHA]),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=False,
+        branch_regexes=["feature/.*", "main"],
+        scan_default_branch=True,
+        branch_activity=_activity_window(),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["feature/A", "main"]
+
+
+def test_branch_activity_with_all_branches_preserves_remote_order(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("feature/B", FEATURE_B_HEAD_SHA),
+                    ("main", MAIN_SHA),
+                    ("feature/A", FEATURE_A_SHA),
+                    ("feature/C", FEATURE_C_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764941400, FEATURE_C_SHA, [MAIN_SHA]),
+                    (1764939889, FEATURE_B_HEAD_SHA, [FEATURE_B_ACTIVE_SHA]),
+                    (1764936000, FEATURE_B_ACTIVE_SHA, [MAIN_SHA]),
+                    (1764927000, FEATURE_A_SHA, [MAIN_SHA]),
+                    (1764919943, MAIN_SHA, [BASE_SHA]),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=True,
+        scan_default_branch=False,
+        branch_activity=_activity_window(),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["feature/B", "feature/A"]
+
+
+def test_branch_activity_since_only_is_open_ended(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("feature/A", FEATURE_A_SHA),
+                    ("feature/C", FEATURE_C_SHA),
+                ],
+                default_branch="feature/A",
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764941400, FEATURE_C_SHA, [BASE_SHA]),
+                    (1764927000, FEATURE_A_SHA, [BASE_SHA]),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=True,
+        scan_default_branch=False,
+        branch_activity=BranchActivityConfig(since="20251205T180000"),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["feature/A", "feature/C"]
+
+
+def test_branch_activity_until_only_is_open_ended(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("feature/A", FEATURE_A_SHA),
+                    ("feature/C", FEATURE_C_SHA),
+                ],
+                default_branch="feature/A",
+            )
+        if "rev-list" in cmd:
+            return _rev_list_output(
+                [
+                    (1764927000, FEATURE_A_SHA, [BASE_SHA]),
+                    (1764941400, FEATURE_C_SHA, []),
+                    (1764916000, BASE_SHA, []),
+                ]
+            )
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=True,
+        scan_default_branch=False,
+        branch_activity=BranchActivityConfig(until="20251205T210000"),
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert [p.branch for p in success[0].packages] == ["feature/A"]
 
 
 def test_clone_failure_is_marked_failed(monkeypatch, tmp_path: Path):
-    class _StubGHAccess:
+    class _CloneFailureStub:
         def __init__(self, *_, **__):
             pass
 
@@ -182,7 +557,7 @@ def test_clone_failure_is_marked_failed(monkeypatch, tmp_path: Path):
         async def clone(self, repo: GHRepository, base_work_dir: Path):
             repo.mark_inaccessible("clone failed")
 
-    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _CloneFailureStub)
 
     def fake_run_trivy_fs(target_dir: Path, output_json: Path):
         raise AssertionError("trivy should not be called when clone failed")
@@ -201,3 +576,47 @@ def test_clone_failure_is_marked_failed(monkeypatch, tmp_path: Path):
     assert success == []
     assert len(failed) == 1
     assert failed[0].access_error == "clone failed"
+
+
+def test_branch_metadata_failure_does_not_fallback_to_main(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+        raise AssertionError("trivy should not be called when branch metadata cannot be loaded")
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            raise subprocess.CalledProcessError(returncode=1, cmd=cmd)
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    import subprocess
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=False,
+        branch_regexes=["release/.*"],
+        scan_default_branch=False,
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert success == []
+    assert len(failed) == 1
+    assert failed[0].access_error == "no branches to scan"

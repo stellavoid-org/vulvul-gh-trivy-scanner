@@ -9,6 +9,7 @@ Scan multiple GitHub repositories with `trivy fs --list-all-pkgs`, then aggregat
 - `api.md`: CLI interface, arguments, outputs, config format.
 - `logic.md`: Processing flow, concurrency model, component roles.
 - `ops.md`: Operational tips (performance, logs, cleanup).
+- `decisions.md`: Short public design records for contributors and maintainers.
 
 ## Quick usage
 ```bash
@@ -18,23 +19,34 @@ vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-p
 If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will contain the `results/` subdir for CSVs and artifacts.
 
 ## Outputs
-- `packages.csv`: owner, repo, branch, commit_hash, package, version
-- `vuls.csv`: owner, repo, branch, commit_hash, file_path, vulnerability, package, version, fixed_version
+- `results/packages.csv`: owner/repo/branch/commit/package/version
+- `results/vuls.csv`: owner/repo/branch/commit/file_path/vulnerability/package/version/fixed_version
 
 ## Config example
 ```json
 {
   "repos": {
     "owner1": {
-      "org_token_name": "ORG_TOKEN", // optional
+      "org_token_name": "ORG_TOKEN",
+      "all_branches": false,
+      "branch_regexes": ["feature/.*"],
+      "scan_default_branch": true,
+      "branch_activity": {
+        "past_days": 14
+      },
       "repos": [
         "repoA",
         {
           "repo_name": "private-repo",
-          "repo_token_name": "REPO_TOKEN", // optional
-          "all_branches": false,           // optional (default true)
-          "branch_regexes": ["main", "release/.*"], // required if all_branches=false
-          "scan_default_branch": true      // optional (default true)
+          "repo_token_name": "REPO_TOKEN",
+          "branch_activity": {
+            "since": "20260401T000000",
+            "until": "20260407T235959"
+          }
+        },
+        {
+          "repo_name": "repo-without-activity-filter",
+          "branch_activity": null
         }
       ]
     },
@@ -42,3 +54,14 @@ If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will
   }
 }
 ```
+
+## Branch filtering summary
+- Name filter: `all_branches` and `branch_regexes`
+- History filter: `branch_activity`
+- Safety override: `scan_default_branch=true` always includes the default branch
+- Relative mode: `past_days`
+- Absolute mode: `since` and `until`
+  - Open-ended absolute windows are allowed with `since` only or `until` only
+- Safety behavior: if remote branch metadata cannot be loaded safely, the repo fails closed instead of falling back to `main`
+
+See `api.md` for config details and `logic.md` for the exact selection flow.

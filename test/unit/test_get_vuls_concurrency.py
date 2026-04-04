@@ -38,8 +38,14 @@ def test_clone_runs_concurrently(monkeypatch, tmp_path: Path):
         return type("R", (), {"stdout": ""})()
 
     def fake_check_output(cmd, text=False, env=None, timeout=None):
-        if "branch" in cmd:
-            return "  origin/main\n  origin/feature\n"
+        if "for-each-ref" in cmd:
+            return (
+                "refs/remotes/origin/HEAD\torigin\tabc\trefs/remotes/origin/main\n"
+                "refs/remotes/origin/main\torigin/main\tabc\t\n"
+                "refs/remotes/origin/feature\torigin/feature\tdef\t\n"
+            )
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
         if "rev-parse" in cmd:
             return "abc\n"
         return ""

@@ -1,6 +1,6 @@
 # vulvul-gh-trivy-scanner
 
-Scan multiple GitHub repositories with Trivy and flatten all packages/vulnerabilities to CSV. Supports local runs and GitHub Actions.
+Scan multiple GitHub repositories with Trivy and flatten all packages and vulnerabilities to CSV. Supports local runs and GitHub Actions.
 
 - Docs: see `doc/en/` (API, logic, ops). Japanese docs are in `doc/jp/`.
 - Package: `src/vulvul_gh_trivy_scanner/`
@@ -20,7 +20,7 @@ By default outputs land in `./results`; override with `--out <dir>` to use `<dir
 
 ## Structure
 - `src/vulvul_gh_trivy_scanner/`: implementation (DTOs, Trivy runner, GitHub access, CLI)
-- `config/repos.json`: target repos (owner → [repo, ...])
+- `config/repos.json`: target repos (owner -> [repo, ...])
 - `doc/en/`, `doc/jp/`: usage, API, logic, ops
 - `test/unit/`: unit tests
 - Default output path: `./results` (not tracked)
@@ -34,15 +34,26 @@ By default outputs land in `./results`; override with `--out <dir>` to use `<dir
 {
   "repos": {
     "your-org": {
-      "org_token_name": "ORG_TOKEN",   // optional
+      "org_token_name": "ORG_TOKEN",
+      "all_branches": false,
+      "branch_regexes": ["feature/.*", "release/.*"],
+      "scan_default_branch": true,
+      "branch_activity": {
+        "past_days": 14
+      },
       "repos": [
         "public-repo",
         {
           "repo_name": "private-repo",
-          "repo_token_name": "REPO_TOKEN",  // optional, overrides org token
-          "all_branches": false,
-          "branch_regexes": ["main", "release/.*"], // required if all_branches=false
-          "scan_default_branch": true               // ensure default branch is included
+          "repo_token_name": "REPO_TOKEN",
+          "branch_activity": {
+            "since": "20260401T000000",
+            "until": "20260407T235959"
+          }
+        },
+        {
+          "repo_name": "repo-without-activity-filter",
+          "branch_activity": null
         }
       ]
     }
@@ -51,7 +62,22 @@ By default outputs land in `./results`; override with `--out <dir>` to use `<dir
 ```
 Legacy form (`"owner": ["repo1", ...]`) still works.
 
-Tokenless runs: permission check uses `git ls-remote` (no REST). If your credential helper/SSH has access, clone will work; missing access will fail fast with stderr logged. Tokens are the only time non-interactive (`GIT_TERMINAL_PROMPT=0`) is enforced.
+## Branch Selection
+- `all_branches=true`: every remote branch is eligible by name.
+- `all_branches=false`: only branches matching `branch_regexes` are eligible by name.
+- `branch_activity`: optional history-based filter. A branch matches when its reachable history contains at least one commit in the configured time window.
+- `scan_default_branch=true`: always includes the default branch, even when it does not match `branch_regexes` or `branch_activity`.
+
+`branch_activity` supports two modes:
+- Relative window: `{ "past_days": 14 }`
+- Absolute window: `{ "since": "20260401T000000", "until": "20260407T235959" }`
+  - Open-ended forms are also allowed: `since` only or `until` only
+
+Notes:
+- Time comparison uses Git `committerdate`.
+- `since` and `until` are interpreted in the runner's local timezone.
+- This reduces unnecessary branch checkout and Trivy runs, but does not speed up the initial `git clone`.
+- If remote branch metadata cannot be loaded safely, the repo fails closed instead of falling back to `main`.
 
 ## License
 See LICENSE.

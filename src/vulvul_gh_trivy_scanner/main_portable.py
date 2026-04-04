@@ -1,13 +1,17 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from .get_vuls import get_vuls
 from .infra import dump_csv
-from .models_repo import GHRepository
+from .models_repo import BranchActivityConfig, GHRepository
+
+
+_BRANCH_ACTIVITY_TS_RE = re.compile(r"^\d{8}T\d{6}$")
 
 
 def load_repos_from_json(path: Path) -> list[GHRepository]:
@@ -26,6 +30,7 @@ def load_repos_from_json(path: Path) -> list[GHRepository]:
         org_all_branches = None
         org_branch_regexes = None
         org_scan_default_branch = None
+        org_branch_activity = None
 
         if isinstance(value, dict):
             repo_entries = value.get("repos")
@@ -33,6 +38,11 @@ def load_repos_from_json(path: Path) -> list[GHRepository]:
             org_all_branches = value.get("all_branches")
             org_branch_regexes = value.get("branch_regexes")
             org_scan_default_branch = value.get("scan_default_branch")
+            if "branch_activity" in value:
+                org_branch_activity = _parse_branch_activity_config(
+                    value.get("branch_activity"),
+                    f"owner '{owner}'",
+                )
 
         if not isinstance(repo_entries, list):
             raise ValueError(f"repos for owner '{owner}' must be a list")
@@ -49,6 +59,12 @@ def load_repos_from_json(path: Path) -> list[GHRepository]:
                 org_branch_regexes,
                 org_scan_default_branch,
             )
+            branch_activity = org_branch_activity
+            if isinstance(entry, dict) and "branch_activity" in entry:
+                branch_activity = _parse_branch_activity_config(
+                    entry.get("branch_activity"),
+                    f"repo '{owner}/{repo_name}'",
+                )
 
             token_env_name = repo_token_name or org_token_name
             token = None
@@ -69,6 +85,7 @@ def load_repos_from_json(path: Path) -> list[GHRepository]:
                     all_branches=all_branches,
                     branch_regexes=branch_regexes,
                     scan_default_branch=scan_default_branch,
+                    branch_activity=branch_activity,
                 )
             )
     return repos
@@ -79,11 +96,7 @@ def _parse_repo_entry(entry: object, owner: str) -> tuple[str, str | None]:
         return entry, None
 
     if isinstance(entry, dict):
-        repo_name = (
-            entry.get("repo_name")
-            or entry.get("repo")
-            or entry.get("name")
-        )
+        repo_name = entry.get("repo_name") or entry.get("repo") or entry.get("name")
         if not repo_name or not isinstance(repo_name, str):
             raise ValueError(f"repo entry for owner '{owner}' is missing repo_name")
         repo_token_name = entry.get("repo_token_name")
@@ -100,7 +113,6 @@ def _load_token_from_env(env_name: str | None) -> str | None:
     value = os.getenv(env_name)
     if value:
         return value
-    # トークン名が指定されたが環境変数が未設定の場合は素通り（fallback しない）。
     print(f"WARN: env var '{env_name}' not set; continuing without token", file=sys.stderr)
     return None
 
@@ -131,13 +143,59 @@ def _parse_branch_config(
 
     if not all_branches:
         if not branch_regexes or not isinstance(branch_regexes, list):
-            raise ValueError(f"branch_regexes must be a non-empty list when all_branches is false (owner '{owner}')")
+            raise ValueError(
+                f"branch_regexes must be a non-empty list when all_branches is false (owner '{owner}')"
+            )
         if not all(isinstance(r, str) and r for r in branch_regexes):
             raise ValueError(f"branch_regexes must be non-empty strings (owner '{owner}')")
     else:
         branch_regexes = None
 
     return all_branches, branch_regexes, scan_default_branch
+
+
+def _parse_branch_activity_config(
+    raw: object,
+    context: str,
+) -> BranchActivityConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"branch_activity for {context} must be an object or null")
+    if not raw:
+        raise ValueError(f"branch_activity for {context} must not be empty")
+
+    allowed_keys = {"since", "until", "past_days"}
+    unknown_keys = set(raw) - allowed_keys
+    if unknown_keys:
+        names = ", ".join(sorted(unknown_keys))
+        raise ValueError(f"branch_activity for {context} has unknown keys: {names}")
+
+    since = raw.get("since")
+    until = raw.get("until")
+    past_days = raw.get("past_days")
+
+    if past_days is not None:
+        if since is not None or until is not None:
+            raise ValueError(f"branch_activity for {context} cannot combine past_days with since/until")
+        if isinstance(past_days, bool) or not isinstance(past_days, int) or past_days <= 0:
+            raise ValueError(f"branch_activity.past_days for {context} must be a positive integer")
+        return BranchActivityConfig(past_days=past_days)
+
+    if since is None and until is None:
+        raise ValueError(f"branch_activity for {context} must contain since, until, or past_days")
+    _validate_branch_activity_timestamp(since, "since", context)
+    _validate_branch_activity_timestamp(until, "until", context)
+    return BranchActivityConfig(since=since, until=until)
+
+
+def _validate_branch_activity_timestamp(value: object, field_name: str, context: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, str) or not _BRANCH_ACTIVITY_TS_RE.fullmatch(value):
+        raise ValueError(
+            f"branch_activity.{field_name} for {context} must use YYYYMMDDTHHMMSS format"
+        )
 
 
 def main() -> None:
@@ -162,7 +220,6 @@ def main() -> None:
     results_root = out_base / "results"
 
     out_base.mkdir(parents=True, exist_ok=True)
-    # <out>/results ディレクトリ準備（存在すれば中身クリア、なければ作成）
     if results_root.exists():
         for child in results_root.iterdir():
             if child.is_file():
@@ -209,8 +266,7 @@ def main() -> None:
                     "file_path": v.file_path,
                     "vulnerability": v.vulnerability_id,
                     "package": v.package.name if v.package else (v.pkg_name or ""),
-                    "version": v.installed_version
-                    or (v.package.version if v.package else ""),
+                    "version": v.installed_version or (v.package.version if v.package else ""),
                     "fixed_version": v.fixed_version or "",
                 }
             )
