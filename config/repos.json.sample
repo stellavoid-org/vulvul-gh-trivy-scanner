@@ -2,12 +2,28 @@
   "repos": {
     "your-org-or-name-1": {
       "org_token_name": "ORG_1_REPO_READ_PAT",
+      "all_branches": false,
+      "branch_regexes": [
+        "feature/.*",
+        "release/.*"
+      ],
+      "scan_default_branch": true,
+      "branch_activity": {
+        "past_days": 14
+      },
       "repos": [
         {
           "repo_name": "YOUR_ORG1_REPO_1_NAME_HERE",
-          "repo_token_name": "ORG_1_REPO_1_PAT"
+          "repo_token_name": "ORG_1_REPO_1_PAT",
+          "branch_activity": {
+            "since": "20260401T000000",
+            "until": "20260407T235959"
+          }
         },
-        "YOUR_ORG1_REPO_2_NAME_HERE"
+        {
+          "repo_name": "YOUR_ORG1_REPO_2_NAME_HERE",
+          "branch_activity": null
+        }
       ]
     },
     "your-org-or-name-2": {

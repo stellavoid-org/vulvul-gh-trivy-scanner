@@ -1,28 +1,34 @@
 # Logic Overview (EN)
 
 ## Flow
-1. Load config (`repos.json`) and build `GHRepository` list (repo token > org token > no token; env var missing => tokenless, no fallback). Branch selection: `all_branches=true` scans all; `all_branches=false` filters remote branches by `branch_regexes` and optionally includes the default branch.
-2. Permission check in parallel via `GHAccessWithThrottling.get_permissions` (Tokenless: `git ls-remote`; Token: GitHub API `/repos/{owner}/{repo}`; failures log ERROR and mark repo inaccessible).
-3. Clone accessible repos in parallel; set `work_dir`.
-4. List branches via `git branch -r` (excluding `origin/HEAD`); fallback to `["main"]`.
-5. Scan: repositories run in parallel; within a repo, branches run sequentially (`checkout -> rev-parse -> trivy fs --list-all-pkgs -> parse`).
-6. Aggregate into `packages.csv` / `vuls.csv` under `<out>/results`; delete work dirs if `--clear-work-dir`.
+1. Load config (`repos.json`) and build the `GHRepository` list (repo token > org token > no token; missing env vars remain tokenless, with no fallback).
+2. Check permissions in parallel via `GHAccessWithThrottling.get_permissions`.
+3. Clone accessible repos in parallel and set `work_dir`.
+4. Load remote branch metadata from Git refs, resolve the default branch, and apply branch selection:
+   - name filter from `all_branches` and `branch_regexes`
+   - optional history filter from `branch_activity`
+   - unconditional inclusion of the default branch when `scan_default_branch=true`
+5. Evaluate branch activity from Git history without checking out each branch. A branch matches when its reachable history contains at least one commit in the configured time window.
+6. Scan repositories in parallel. Within a repo, selected branches are processed sequentially with `checkout -> rev-parse -> trivy fs --list-all-pkgs -> parse`.
+7. Aggregate into `packages.csv` and `vuls.csv` under `<out>/results`, then delete work dirs if `--clear-work-dir`.
 
 ## Concurrency Model
-- Across repos: clone/scan in parallel (gh_parallelism/trivy_parallelism).
-- Within a repo: branches are sequential to avoid git checkout conflicts.
+- Across repos: clone and scan in parallel (`gh_parallelism` / `trivy_parallelism`).
+- Within a repo: branches stay sequential to avoid git checkout conflicts.
+- Branch activity filtering happens before checkout, so non-selected branches do not pay checkout or Trivy cost.
 
 ## Components
-- `GHAccessWithThrottling`: semaphore-controlled permission/clone hooks; `_request_repo` is overridable for real API calls.
--, `trivy_runner`: thin wrapper over `trivy fs --format json --list-all-pkgs`.
-- `parse_trivy_json`: converts Results[].Packages/Vulnerabilities to DTOs; attaches branch/commit info.
-- `infra.dump_json/dump_csv`: output helpers.
+- `GHAccessWithThrottling`: semaphore-controlled permission and clone hooks
+- `get_vuls` branch selector: loads remote branch metadata, resolves default branch behavior, and applies history-based activity filtering
+- `trivy_runner`: thin wrapper over `trivy fs --format json --list-all-pkgs`
+- `parse_trivy_json`: converts `Results[].Packages/Vulnerabilities` into DTOs and attaches branch/commit info
+- `infra.dump_json/dump_csv`: output helpers
 
 ## DTOs
 - `Package`: id, name, version, purl/uid, ecosystem, manager, path, branch, commit_hash, depends_on_ids
 - `Vul`: file_path, vulnerability_id, severity, pkg info, installed_version, fixed_version (string), branch, commit_hash, raw
-- `GHRepository`: owner/repo, branches, work_dir/out_dir, packages/vulnerabilities, access state
+- `GHRepository`: owner/repo, branch selection config, work_dir/out_dir, packages/vulnerabilities, access state
 
 ## Cleanup
-- `<out>/results` is cleared at start (default base is current directory).
+- `<out>/results` is cleared at start (default base is the current directory).
 - `--clear-work-dir` deletes cloned work dirs after each repo is processed.

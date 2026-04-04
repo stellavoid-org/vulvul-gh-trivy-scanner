@@ -23,7 +23,7 @@ class _StubGHAccess:
 def test_clone_runs_concurrently(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         output_json.write_text('{"Results":[]}', encoding="utf-8")
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -38,8 +38,14 @@ def test_clone_runs_concurrently(monkeypatch, tmp_path: Path):
         return type("R", (), {"stdout": ""})()
 
     def fake_check_output(cmd, text=False, env=None, timeout=None):
-        if "branch" in cmd:
-            return "  origin/main\n  origin/feature\n"
+        if "for-each-ref" in cmd:
+            return (
+                "refs/remotes/origin/HEAD\torigin\tabc\trefs/remotes/origin/main\n"
+                "refs/remotes/origin/main\torigin/main\tabc\t\n"
+                "refs/remotes/origin/feature\torigin/feature\tdef\t\n"
+            )
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
         if "rev-parse" in cmd:
             return "abc\n"
         return ""
