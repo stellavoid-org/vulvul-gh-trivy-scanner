@@ -11,7 +11,8 @@ GitHub上の複数リポをTrivyでスキャンし、全パッケージと脆弱
 pip install .
 vulvul-scan \
   --repos config/repos.json \
-  --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir
+  --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir \
+  --log-level INFO
 ```
 `--out` 未指定時はカレント直下の `./results` に出力されます。指定した場合は `<out>/results` 配下に成果物が置かれます。
 
@@ -25,6 +26,13 @@ vulvul-scan \
 ## 出力
 - `packages.csv` : owner, repo, branch, commit_hash, package, version
 - `vuls.csv` : owner, repo, branch, commit_hash, file_path, vulnerability, package, version, fixed_version
+
+## ログ
+- アプリケーションログは `stderr` に出力されます。
+- 既定の `--log-level INFO` では、repo 単位・branch 単位の進行と要約を表示します。
+- `--log-level DEBUG` では、branch 選定理由と Trivy の raw line も `owner/repo/branch` 付きで表示します。
+- Trivy の出力は匿名のまま端末へ垂れ流さず、Python 側で捕捉して context を付けて再出力します。
+- HTTPS URL に埋め込まれた token などの秘匿値は、失敗ログへ出す際に redact されます。
 
 ## ブランチ選定
 - `all_branches=true` の場合、全 remote branch が名前条件の候補になります。

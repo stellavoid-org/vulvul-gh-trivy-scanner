@@ -9,6 +9,7 @@ Poetryのコンソールスクリプト設定で提供されるエントリ。�
 - `--gh-parallelism` (省略可, default 4): 権限確認とcloneの並列度。
 - `--trivy-parallelism` (省略可, default 2): リポ単位スキャンの並列度（リポ内ブランチは逐次）。
 - `--clear-work-dir` (flag): 各リポ処理後に作業ツリーを削除。
+- `--log-level` (省略可, default `INFO`): `DEBUG`, `INFO`, `WARNING`, `ERROR` のいずれか。
 
 ### 設定ファイル (`repos.json`)
 トークンは環境変数名で指定します。repo token が org token より優先され、環境変数が未設定でもフォールバックはしません。
@@ -50,7 +51,7 @@ export REPO_TOKEN="repo-pat"
 ```
 レガシー形式（`"owner": ["repo1", ...]`）も受け付けます。
 
-トークンなしの場合: RESTは叩かず `git ls-remote` で存在と権限を確認します。クレデンシャルヘルパーやSSHでアクセス可能ならそのままcloneされ、権限が無ければstderrを出しつつ該当リポをスキップします。
+トークンなしの場合: RESTは叩かず `git ls-remote` で存在と権限を確認します。クレデンシャルヘルパーやSSHでアクセス可能ならそのままcloneされ、権限が無ければ stderr にエラーログを出しつつ該当リポをスキップします。
 
 ### ブランチ選定設定
 - `all_branches=true`: 全 remote branch が名前条件の候補
@@ -79,11 +80,23 @@ export REPO_TOKEN="repo-pat"
 - repo-level の `branch_activity` object は owner-level object を丸ごと置き換える
 - object の deep merge はしない
 
-トークンなしの場合: RESTは叩かず `git ls-remote` で存在/権限を確認。クレデンシャルヘルパーやSSHでアクセス可能ならそのままclone。権限が無ければstderrを出しつつ該当リポをスキップ。
-
 ### 出力ファイル
 - `packages.csv`: `owner,repo,branch,commit_hash,package,version`
 - `vuls.csv`: `owner,repo,branch,commit_hash,file_path,vulnerability,package,version,fixed_version`
+
+### ログの挙動
+- ログは `stderr` に出力します。CSV や JSON 成果物はファイルへ書き込みます。
+- 既定の `INFO` では、実行開始/終了、branch 選定 summary、repo scan、branch scan、cleanup、CSV 出力 summary を表示します。
+- `DEBUG` では、branch ごとの選定理由、commit hash 解決、parse 件数、Trivy の raw stream line も表示します。
+- Trivy の raw line は Python 側で捕捉し、`owner`, `repo`, `branch`, `stream` を付けて再出力します。
+- failure log の `stderr_tail` などには sanitize を適用し、HTTPS URL に含まれる token は redact します。
+
+例:
+
+```text
+INFO event="branch_scan_started" owner="alice" repo="demo" branch="main" phase="branch_scan" branch_index=1 branch_total=3
+DEBUG event="trivy_stream" owner="alice" repo="demo" branch="main" phase="trivy" line="INFO Number of language-specific files num=3" stream="stderr"
+```
 
 ### 実行例
 ```bash
@@ -92,12 +105,13 @@ vulvul-scan \
   --out out_dir \
   --gh-parallelism 5 \
   --trivy-parallelism 5 \
-  --clear-work-dir
+  --clear-work-dir \
+  --log-level INFO
 ```
 
 ## Pythonモジュール
 - `vulvul_gh_trivy_scanner.get_vuls.get_vuls(repos, gh_parallelism, trivy_parallelism, out_root, clear_work_dir)`
   - GHRepositoryのリストを受け取り、成功リポ/失敗リポを返す
 - DTO: `models_repo.GHRepository`, `models_vuln.Package`, `models_vuln.Vul`
-- 実行ラッパ: `trivy_runner.run_trivy_fs(target_dir, output_json)`
+- 実行ラッパ: `trivy_runner.run_trivy_fs(target_dir, output_json, owner=..., repo=..., branch=...)`
 - GitHubアクセス: `api.GHAccessWithThrottling`（権限確認とcloneの並列制御フック）

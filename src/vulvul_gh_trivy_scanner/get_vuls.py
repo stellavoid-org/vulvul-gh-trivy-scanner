@@ -1,10 +1,11 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
-import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -12,8 +13,10 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 from .api import GHAccessWithThrottling
+from .logging_utils import log_event, sanitize_lines
 from .models_repo import BranchActivityConfig, GHRepository
 from .models_vuln import Package, Vul
+from .subprocess_utils import tail_lines
 from .trivy_runner import run_trivy_fs
 
 
@@ -33,6 +36,15 @@ class _BranchActivityWindow:
 class _CommitGraph:
     parents_by_sha: dict[str, list[str]]
     commit_ts_by_sha: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _BranchSelectionResult:
+    selected_branches: list[str]
+    default_branch: str | None
+    remote_branch_count: int
+    skipped_name_count: int
+    skipped_activity_count: int
 
 
 async def _process_permissions(
@@ -215,17 +227,28 @@ def _scan_repo_sync(
     clear_work_dir: bool,
     reference_now: datetime,
 ) -> GHRepository:
+    started_at = time.monotonic()
     if not repo.work_dir:
         repo.mark_inaccessible("clone failed")
         return repo
 
-    print(f"INFO: start scanning {repo.owner}/{repo.repo}", file=sys.stderr)
-
     if not repo.branches:
-        repo.branches = _select_remote_branches(repo, reference_now)
-        if not repo.branches:
+        selection = _select_remote_branches(repo, reference_now)
+        if selection is None:
             repo.mark_inaccessible("no branches to scan")
+            log_event(
+                logging.ERROR,
+                event="repo_scan_failed",
+                phase="repo_scan",
+                owner=repo.owner,
+                repo=repo.repo,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                failed_branch="-",
+                reason=repo.access_error,
+            )
             return repo
+        repo.branches = selection.selected_branches
+        _log_branch_selection(repo, selection)
 
     repo.out_dir = out_root / "repos" / f"{repo.owner}__{repo.repo}"
     repo.out_dir.mkdir(parents=True, exist_ok=True)
@@ -233,24 +256,63 @@ def _scan_repo_sync(
     repo.vulnerabilities = []
     repo.packages = []
 
+    log_event(
+        logging.INFO,
+        event="repo_scan_started",
+        phase="repo_scan",
+        owner=repo.owner,
+        repo=repo.repo,
+        selected_branch_count=len(repo.branches),
+    )
     _scan_branches_sync(repo, repo.branches)
 
     if clear_work_dir and repo.work_dir:
         shutil.rmtree(repo.work_dir, ignore_errors=True)
+        log_event(
+            logging.INFO,
+            event="work_dir_cleared",
+            phase="cleanup",
+            owner=repo.owner,
+            repo=repo.repo,
+            path=str(repo.work_dir.resolve()),
+        )
         repo.work_dir = None
 
-    print(f"INFO: finished scanning {repo.owner}/{repo.repo}", file=sys.stderr)
+    if repo.is_accessible:
+        log_event(
+            logging.INFO,
+            event="repo_scan_succeeded",
+            phase="repo_scan",
+            owner=repo.owner,
+            repo=repo.repo,
+            branch_count=len(repo.branches),
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+            package_count=len(repo.packages),
+            vulnerability_count=len(repo.vulnerabilities),
+        )
+    else:
+        log_event(
+            logging.ERROR,
+            event="repo_scan_failed",
+            phase="repo_scan",
+            owner=repo.owner,
+            repo=repo.repo,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+            failed_branch=(repo.branches[-1] if repo.branches else "-"),
+            reason=repo.access_error or "unknown error",
+        )
 
     return repo
 
 
-def _select_remote_branches(repo: GHRepository, reference_now: datetime) -> list[str]:
+def _select_remote_branches(repo: GHRepository, reference_now: datetime) -> _BranchSelectionResult | None:
     if not repo.work_dir:
-        return []
+        return None
 
-    branch_refs, default_branch = _load_remote_branch_metadata(repo.work_dir)
-    if not branch_refs:
-        return []
+    metadata = _load_remote_branch_metadata(repo.work_dir)
+    if metadata is None:
+        return None
+    branch_refs, default_branch = metadata
 
     regexes = [re.compile(pattern) for pattern in (repo.branch_regexes or [])]
     activity_window = _resolve_branch_activity_window(repo.branch_activity, reference_now)
@@ -267,28 +329,71 @@ def _select_remote_branches(repo: GHRepository, reference_now: datetime) -> list
     activity_memo: dict[str, bool] = {}
 
     selected: list[str] = []
+    skipped_name_count = 0
+    skipped_activity_count = 0
     for ref in branch_refs:
-        if default_branch and ref.name == default_branch and repo.scan_default_branch:
-            include = True
-        else:
-            include = _branch_name_matches(ref.name, repo.all_branches, regexes)
-            if include and commit_graph and activity_window:
-                include = _branch_activity_matches(
-                    ref.head_sha,
-                    commit_graph.parents_by_sha,
-                    active_commits,
-                    activity_memo,
-                )
+        forced_default = bool(default_branch and ref.name == default_branch and repo.scan_default_branch)
+        name_match = _branch_name_matches(ref.name, repo.all_branches, regexes)
+        activity_match = True
+        if commit_graph and activity_window:
+            activity_match = _branch_activity_matches(
+                ref.head_sha,
+                commit_graph.parents_by_sha,
+                active_commits,
+                activity_memo,
+            )
+
+        include = forced_default or (name_match and activity_match)
         if include and ref.name not in selected:
             selected.append(ref.name)
+            log_event(
+                logging.DEBUG,
+                event="branch_selected",
+                phase="branch_selection",
+                owner=repo.owner,
+                repo=repo.repo,
+                branch=ref.name,
+                reason="default_branch_forced" if forced_default else ("activity_match" if activity_window else "name_match"),
+            )
+        elif not include:
+            if not name_match:
+                skipped_name_count += 1
+                reason = "name_mismatch"
+            else:
+                skipped_activity_count += 1
+                reason = "activity_mismatch"
+            log_event(
+                logging.DEBUG,
+                event="branch_skipped",
+                phase="branch_selection",
+                owner=repo.owner,
+                repo=repo.repo,
+                branch=ref.name,
+                reason=reason,
+            )
 
     if repo.scan_default_branch and default_branch and default_branch not in selected:
         selected.append(default_branch)
+        log_event(
+            logging.DEBUG,
+            event="branch_selected",
+            phase="branch_selection",
+            owner=repo.owner,
+            repo=repo.repo,
+            branch=default_branch,
+            reason="default_branch_forced",
+        )
 
-    return selected
+    return _BranchSelectionResult(
+        selected_branches=selected,
+        default_branch=default_branch,
+        remote_branch_count=len(branch_refs),
+        skipped_name_count=skipped_name_count,
+        skipped_activity_count=skipped_activity_count,
+    )
 
 
-def _load_remote_branch_metadata(work_dir: Path) -> tuple[list[_RemoteBranchRef], str | None]:
+def _load_remote_branch_metadata(work_dir: Path) -> tuple[list[_RemoteBranchRef], str | None] | None:
     try:
         output = subprocess.check_output(
             [
@@ -304,7 +409,7 @@ def _load_remote_branch_metadata(work_dir: Path) -> tuple[list[_RemoteBranchRef]
             timeout=60,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return [], None
+        return None
 
     default_branch = None
     branch_refs: list[_RemoteBranchRef] = []
@@ -444,32 +549,131 @@ def _branch_activity_matches(
 
 
 def _scan_branches_sync(repo: GHRepository, branches: List[str]) -> None:
-    for branch in branches:
+    branch_total = len(branches)
+    for index, branch in enumerate(branches, start=1):
+        branch_started_at = time.monotonic()
+        log_event(
+            logging.INFO,
+            event="branch_scan_started",
+            phase="branch_scan",
+            owner=repo.owner,
+            repo=repo.repo,
+            branch=branch,
+            branch_index=index,
+            branch_total=branch_total,
+        )
         try:
             vuls, pkgs = _process_branch_sync(repo, branch)
             repo.vulnerabilities.extend(vuls)
             repo.packages.extend(pkgs)
+            commit_hash = pkgs[0].commit_hash if pkgs else (vuls[0].commit_hash if vuls else _get_commit_hash(repo.work_dir))
+            log_event(
+                logging.INFO,
+                event="branch_scan_succeeded",
+                phase="branch_scan",
+                owner=repo.owner,
+                repo=repo.repo,
+                branch=branch,
+                commit_hash=commit_hash or "",
+                duration_ms=int((time.monotonic() - branch_started_at) * 1000),
+                package_count=len(pkgs),
+                vulnerability_count=len(vuls),
+            )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             repo.mark_inaccessible(f"branch checkout failed: {branch}: {exc}")
+            log_event(
+                logging.ERROR,
+                event="branch_scan_failed",
+                phase="branch_scan",
+                owner=repo.owner,
+                repo=repo.repo,
+                branch=branch,
+                duration_ms=int((time.monotonic() - branch_started_at) * 1000),
+                reason=str(exc),
+            )
             break
 
 
 def _process_branch_sync(repo: GHRepository, branch: str) -> tuple[list[Vul], list[Package]]:
-    _checkout_branch(repo.work_dir, branch)
+    _checkout_branch(repo, branch)
     commit_hash = _get_commit_hash(repo.work_dir)
+    log_event(
+        logging.DEBUG,
+        event="commit_resolved",
+        phase="branch_scan",
+        owner=repo.owner,
+        repo=repo.repo,
+        branch=branch,
+        commit_hash=commit_hash,
+    )
 
     trivy_json = repo.out_dir / f"{_branch_artifact_name(branch)}_trivy.json"
-    run_trivy_fs(repo.work_dir, trivy_json)
+    run_trivy_fs(
+        repo.work_dir,
+        trivy_json,
+        owner=repo.owner,
+        repo=repo.repo,
+        branch=branch,
+    )
 
-    return parse_trivy_json(trivy_json, branch=branch, commit_hash=commit_hash)
+    vuls, pkgs = parse_trivy_json(trivy_json, branch=branch, commit_hash=commit_hash)
+    log_event(
+        logging.DEBUG,
+        event="trivy_json_parsed",
+        phase="parse",
+        owner=repo.owner,
+        repo=repo.repo,
+        branch=branch,
+        package_count=len(pkgs),
+        vulnerability_count=len(vuls),
+    )
+    return vuls, pkgs
 
 
-def _checkout_branch(work_dir: Path, branch: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(work_dir), "checkout", branch],
-        check=True,
-        env=_git_env(),
-        timeout=120,
+def _checkout_branch(repo: GHRepository, branch: str) -> None:
+    work_dir = repo.work_dir
+    started_at = time.monotonic()
+    log_event(
+        logging.DEBUG,
+        event="checkout_started",
+        phase="checkout",
+        owner=repo.owner,
+        repo=repo.repo,
+        branch=branch,
+        work_dir=str(work_dir.resolve()),
+    )
+    try:
+        subprocess.run(
+            ["git", "-C", str(work_dir), "checkout", branch],
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+            text=True,
+            timeout=120,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        log_event(
+            logging.ERROR,
+            event="checkout_failed",
+            phase="checkout",
+            owner=repo.owner,
+            repo=repo.repo,
+            branch=branch,
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+            reason=str(exc),
+            stderr_tail=_stderr_tail_from_exception(exc),
+            work_dir=str(work_dir.resolve()),
+        )
+        raise
+    log_event(
+        logging.DEBUG,
+        event="checkout_succeeded",
+        phase="checkout",
+        owner=repo.owner,
+        repo=repo.repo,
+        branch=branch,
+        duration_ms=int((time.monotonic() - started_at) * 1000),
+        work_dir=str(work_dir.resolve()),
     )
 
 
@@ -486,6 +690,30 @@ def _get_commit_hash(work_dir: Path) -> str:
 
 def _branch_artifact_name(branch: str) -> str:
     return branch.replace("/", "__")
+
+
+def _log_branch_selection(repo: GHRepository, selection: _BranchSelectionResult) -> None:
+    log_event(
+        logging.INFO,
+        event="branch_selection_summary",
+        phase="branch_selection",
+        owner=repo.owner,
+        repo=repo.repo,
+        activity_filter_enabled=repo.branch_activity is not None,
+        default_branch=selection.default_branch or "-",
+        remote_branch_count=selection.remote_branch_count,
+        scan_default_branch=repo.scan_default_branch,
+        selected_branch_count=len(selection.selected_branches),
+        skipped_activity_count=selection.skipped_activity_count,
+        skipped_name_count=selection.skipped_name_count,
+    )
+
+
+def _stderr_tail_from_exception(exc: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> list[str]:
+    stderr = getattr(exc, "stderr", None)
+    if not isinstance(stderr, str) or not stderr:
+        return []
+    return sanitize_lines(tail_lines(stderr, limit=20))
 
 
 def _git_env() -> dict[str, str]:

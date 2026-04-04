@@ -11,8 +11,12 @@
 - `<out>/results` は毎回クリーンアップされる（デフォルト base はカレントディレクトリ）
 
 ## ログ
-- Trivy標準ログが多い場合は、将来的に `trivy_runner` へ `--quiet` などを渡す拡張が可能
-- 権限、clone、checkout 失敗時はリポを failed として扱い、警告を出す
+- ログは `stderr` に出力する
+- 通常運用は `--log-level INFO` を使う。進行確認に必要な event を見せつつ、端末を過度に埋めない
+- branch 選定理由や Trivy の raw line を見たい場合だけ `--log-level DEBUG` を使う
+- Trivy の raw line は匿名で透過せず、`owner/repo/branch` を付けて再出力する
+- 権限、clone、checkout、Trivy 失敗時は `ERROR` event と sanitize 済み `stderr_tail` を出す
+- HTTPS URL に含まれる token のような値は redact してからログへ出す
 
 ## トラブルシュート
 - `index.lock` 競合: branch 逐次処理で回避済み。残る場合は `.git/index.lock` を手動削除する

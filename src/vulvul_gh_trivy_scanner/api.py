@@ -1,13 +1,15 @@
 import asyncio
 import json
 import os
+import logging
 import subprocess
-import sys
 from pathlib import Path
 from typing import Tuple
 from urllib import error, parse, request
 
+from .logging_utils import log_event, sanitize_lines
 from .models_repo import GHRepository
+from .subprocess_utils import run_checked_capture, tail_lines
 
 
 class GHAccessWithThrottling:
@@ -25,11 +27,41 @@ class GHAccessWithThrottling:
         デフォルト実装は実 API を叩き、テストや本番で _request_repo を差し替え可能にする。
         """
         async with self._sem_perm:
+            method = _permission_method(repo)
+            started_at = asyncio.get_running_loop().time()
+            log_event(
+                logging.DEBUG,
+                event="permission_check_started",
+                phase="permission",
+                owner=repo.owner,
+                repo=repo.repo,
+                method=method,
+            )
             ok, reason = await self._request_repo(repo)
+            duration_ms = int((asyncio.get_running_loop().time() - started_at) * 1000)
             if ok:
                 repo.mark_accessible()
+                log_event(
+                    logging.DEBUG,
+                    event="permission_check_succeeded",
+                    phase="permission",
+                    owner=repo.owner,
+                    repo=repo.repo,
+                    duration_ms=duration_ms,
+                    method=method,
+                )
             else:
                 repo.mark_inaccessible(reason or "access denied")
+                log_event(
+                    logging.ERROR,
+                    event="permission_check_failed",
+                    phase="permission",
+                    owner=repo.owner,
+                    repo=repo.repo,
+                    duration_ms=duration_ms,
+                    method=method,
+                    reason=reason or "access denied",
+                )
 
     async def _request_repo(self, repo: GHRepository) -> Tuple[bool, str | None]:
         """
@@ -61,10 +93,8 @@ class GHAccessWithThrottling:
             # - 403 + {"message": "Resource not accessible by personal access token"}
             # - 404 + {"message": "Not Found"} (private or missing)
             reason = f"GitHub API {exc.code}: {message or exc.reason or 'unknown error'}"
-            _log_error(f"permission check failed for {repo.owner}/{repo.repo}: {reason}")
             return False, reason
         except Exception as exc:  # pragma: no cover - defensive
-            _log_error(f"permission check error for {repo.owner}/{repo.repo}: {exc}")
             return False, str(exc)
 
     def _check_via_git(self, repo: GHRepository) -> Tuple[bool, str | None]:
@@ -73,25 +103,19 @@ class GHAccessWithThrottling:
         """
         url = f"{repo.base_url.rstrip('/')}/{repo.owner}/{repo.repo}.git"
         cmd = ["git", "ls-remote", "--heads", url]
-        _log_info(f"git ls-remote check: {url}")
         try:
-            subprocess.run(
+            run_checked_capture(
                 cmd,
-                check=True,
                 env=_clone_env(repo.token),
                 timeout=30,
-                capture_output=True,
-                text=True,
             )
             return True, None
         except subprocess.CalledProcessError as exc:
             stderr = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
             reason = f"git ls-remote failed: {stderr or exc}"
-            _log_error(f"{repo.owner}/{repo.repo}: {reason}")
             return False, reason
         except subprocess.TimeoutExpired:
             reason = "git ls-remote timed out"
-            _log_error(f"{repo.owner}/{repo.repo}: {reason}")
             return False, reason
 
     async def clone(self, repo: GHRepository, base_work_dir: Path) -> None:
@@ -108,22 +132,59 @@ class GHAccessWithThrottling:
                 _inject_token_into_url(url, repo.token),
                 str(repo_dir),
             ]
+            started_at = asyncio.get_running_loop().time()
+            log_event(
+                logging.DEBUG,
+                event="clone_started",
+                phase="clone",
+                owner=repo.owner,
+                repo=repo.repo,
+                target_dir=str(repo_dir.resolve()),
+            )
 
             try:
                 await asyncio.to_thread(
-                    subprocess.run,
+                    run_checked_capture,
                     cmd,
-                    True,
                     env=_clone_env(repo.token),
                     timeout=300,
-                    capture_output=True,
-                    text=True,
                 )
                 repo.work_dir = repo_dir
-            except subprocess.CalledProcessError:
+                log_event(
+                    logging.DEBUG,
+                    event="clone_succeeded",
+                    phase="clone",
+                    owner=repo.owner,
+                    repo=repo.repo,
+                    duration_ms=int((asyncio.get_running_loop().time() - started_at) * 1000),
+                    target_dir=str(repo_dir.resolve()),
+                )
+            except subprocess.CalledProcessError as exc:
                 repo.mark_inaccessible("clone failed")
+                log_event(
+                    logging.ERROR,
+                    event="clone_failed",
+                    phase="clone",
+                    owner=repo.owner,
+                    repo=repo.repo,
+                    duration_ms=int((asyncio.get_running_loop().time() - started_at) * 1000),
+                    reason="clone failed",
+                    stderr_tail=_stderr_tail_from_text(exc.stderr),
+                    target_dir=str(repo_dir.resolve()),
+                )
             except subprocess.TimeoutExpired:
                 repo.mark_inaccessible("clone timed out")
+                log_event(
+                    logging.ERROR,
+                    event="clone_failed",
+                    phase="clone",
+                    owner=repo.owner,
+                    repo=repo.repo,
+                    duration_ms=int((asyncio.get_running_loop().time() - started_at) * 1000),
+                    reason="clone timed out",
+                    stderr_tail=[],
+                    target_dir=str(repo_dir.resolve()),
+                )
 
 
 def _extract_github_error_message(exc: error.HTTPError) -> str | None:
@@ -144,16 +205,15 @@ def _extract_github_error_message(exc: error.HTTPError) -> str | None:
     return message
 
 
-def _log_error(message: str) -> None:
-    print(f"ERROR: {message}", file=sys.stderr)
+def _permission_method(repo: GHRepository) -> str:
+    return "github_api" if repo.token else "git"
 
 
-def _log_warn(message: str) -> None:
-    print(f"WARN: {message}", file=sys.stderr)
+def _stderr_tail_from_text(stderr: str | None) -> list[str]:
+    if not isinstance(stderr, str) or not stderr:
+        return []
+    return sanitize_lines(tail_lines(stderr, limit=20))
 
-
-def _log_info(message: str) -> None:
-    print(f"INFO: {message}", file=sys.stderr)
 
 def _inject_token_into_url(url: str, token: str | None) -> str:
     """

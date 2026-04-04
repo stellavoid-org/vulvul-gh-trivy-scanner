@@ -35,3 +35,34 @@ Status:
 - clone 時間自体は減らない。
 - merge で取り込まれた commit も reachable history として数える。
 - push 時刻は使わない。
+
+## Structured Logging And Trivy Relay
+
+Status:
+- Adopted
+
+背景:
+- repository scan は並列で動くため、無名の tool 出力はすぐ読めなくなる。
+- maintainer は失敗調査に十分な文脈を必要とするが、token のような秘匿値は出してはいけない。
+- 長期保守では、Python 側が logging contract を持ち、Trivy は subprocess として扱う方が単純で壊れにくい。
+
+判断:
+- アプリケーションログは `stderr` へ、1 行 1 event の構造化ログとして出す。
+- `INFO` は進行と要約に絞り、branch 選定詳細や Trivy raw line は `DEBUG` に寄せる。
+- Trivy の stdout/stderr は Python で捕捉し、`owner/repo/branch/stream` を付けて再出力する。
+- 失敗 excerpt に含まれる token 的な値は redact する。
+
+実装の形:
+- `propagate=False` の専用 logger `vulvul_gh_trivy_scanner` を使う。
+- event 整形と subprocess capture は shared helper へ寄せる。
+- logging contract の正本は、event 指向の実装と unit test で担保する。
+
+不採用とした案:
+- Trivy 出力をそのまま透過する方法: 並列実行時に repo/branch 文脈が失われる。
+- Trivy の message 意味を Python で再構築する方法: 保守コストが高い。
+- `print` を残す方法: stderr/stdout と level の一貫性が崩れる。
+
+運用上の意味:
+- 通常運用では `INFO` で十分読める。
+- 深い調査が必要なときだけ `DEBUG` を使えばよい。
+- 失敗 excerpt は有用性を保ちつつ、token 漏えいを避けられる。

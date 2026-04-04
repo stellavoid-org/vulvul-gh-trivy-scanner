@@ -9,12 +9,13 @@ GitHub上の複数リポを `trivy fs --list-all-pkgs` で走査し、全パッ�
 - `api.md` : CLIインタフェース、引数、出力ファイル仕様、設定ファイル形式。
 - `logic.md` : 処理フロー、並列モデル、主要コンポーネントの役割。
 - `ops.md` : 運用ヒント（パフォーマンス、ログ抑制、クリーンアップ）。
+- `logging.md` : maintainer / contributor 向けの logging contract と event 群。
 - `decisions.md` : contributor / maintainer 向けの短い設計判断記録。
 
 ## 手早い使い方
 ```bash
 pip install .
-vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir
+vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir --log-level INFO
 ```
 `--out` を省略すると `./results` に出力されます。指定した場合は `<out>/results` 配下に成果物が置かれます。
 
@@ -63,5 +64,11 @@ vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-p
 - 絶対期間: `since` / `until`
   - `since` のみ、`until` のみの open-ended 指定も可能
 - 安全側動作: remote branch metadata を安全に取得できない場合は `main` にフォールバックせず、その repo を failed 扱いにする
+
+## ログの概要
+- ログは `stderr` に出力されます。
+- 既定の `INFO` は通常運用向けで、repo / branch の進行と要約を表示します。
+- `DEBUG` では branch 選定理由と Trivy の raw line も見えます。
+- Trivy の line は `owner/repo/branch` 付きで再出力されるため、並列実行でも読めます。
 
 詳しい設定仕様は `api.md`、選定ロジックは `logic.md` を参照。

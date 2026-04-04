@@ -9,12 +9,13 @@ Scan multiple GitHub repositories with `trivy fs --list-all-pkgs`, then aggregat
 - `api.md`: CLI interface, arguments, outputs, config format.
 - `logic.md`: Processing flow, concurrency model, component roles.
 - `ops.md`: Operational tips (performance, logs, cleanup).
+- `logging.md`: Maintainer-oriented logging contract and event groups.
 - `decisions.md`: Short public design records for contributors and maintainers.
 
 ## Quick usage
 ```bash
 pip install .
-vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir
+vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir --log-level INFO
 ```
 If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will contain the `results/` subdir for CSVs and artifacts.
 
@@ -63,5 +64,11 @@ If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will
 - Absolute mode: `since` and `until`
   - Open-ended absolute windows are allowed with `since` only or `until` only
 - Safety behavior: if remote branch metadata cannot be loaded safely, the repo fails closed instead of falling back to `main`
+
+## Logging summary
+- Logs are written to `stderr`.
+- `INFO` is the default and is intended for normal operation.
+- `DEBUG` additionally shows per-branch selection reasons and Trivy raw stream lines.
+- Trivy lines are re-emitted with `owner/repo/branch` context so parallel runs remain understandable.
 
 See `api.md` for config details and `logic.md` for the exact selection flow.
