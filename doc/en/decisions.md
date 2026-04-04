@@ -35,3 +35,34 @@ Operational consequences:
 - Does not reduce clone time itself.
 - Merge-in commits count as reachable history.
 - Push time is not used.
+
+## Structured Logging And Trivy Relay
+
+Status:
+- Adopted
+
+Why this exists:
+- Repository scans run in parallel, so anonymous tool output becomes unreadable quickly.
+- Maintainers need enough context to debug failures without exposing secrets such as embedded tokens.
+- Long-term maintenance is easier when the Python app owns the logging contract and treats Trivy as a subprocess, not as a second logging framework.
+
+Decision:
+- Emit application logs to `stderr` using structured single-line events.
+- Keep `INFO` focused on progress and summaries; use `DEBUG` for branch-selection detail and Trivy raw stream lines.
+- Capture Trivy stdout/stderr in Python and re-emit each line with `owner/repo/branch/stream` context.
+- Redact token-like values from logged failure excerpts.
+
+Implementation shape:
+- Configure a dedicated `vulvul_gh_trivy_scanner` logger with `propagate=False`.
+- Use shared helpers for event formatting and subprocess capture.
+- Keep the authoritative logging contract in tests plus the event-oriented implementation.
+
+Why not other approaches:
+- Passing Trivy output through unchanged: loses repo/branch context during parallel runs.
+- Reconstructing Trivy messages semantically in Python: adds unnecessary maintenance cost.
+- Leaving ad-hoc `print` calls in place: makes stderr/stdout behavior and log levels inconsistent.
+
+Operational consequences:
+- Normal runs are readable at `INFO`.
+- Deep debugging is available at `DEBUG` without changing scan behavior.
+- Failure excerpts remain useful while avoiding accidental token disclosure.

@@ -9,6 +9,7 @@ Provided via Poetry console_scripts. Calls `vulvul_gh_trivy_scanner.main_portabl
 - `--gh-parallelism` (optional, default 4): Parallelism for GitHub permission checks and clones.
 - `--trivy-parallelism` (optional, default 2): Parallelism across repositories for scanning (branches within a repo are sequential).
 - `--clear-work-dir` (flag): Remove cloned work dirs after processing.
+- `--log-level` (optional, default `INFO`): One of `DEBUG`, `INFO`, `WARNING`, `ERROR`.
 
 ### Config (`repos.json`)
 Supports optional tokens via env var names. Repo tokens override org tokens; no fallback is attempted if env vars are missing.
@@ -80,6 +81,20 @@ Inheritance:
 - `packages.csv`: `owner,repo,branch,commit_hash,package,version`
 - `vuls.csv`: `owner,repo,branch,commit_hash,file_path,vulnerability,package,version,fixed_version`
 
+### Logging behavior
+- Logs are emitted to `stderr`. CSVs and JSON artifacts are written to files only.
+- Default `INFO` shows run start/end, branch-selection summaries, repo scan progress, branch scan progress, cleanup, and CSV output summaries.
+- `DEBUG` additionally shows branch-by-branch selection decisions, commit resolution, parse counts, and Trivy raw stream lines.
+- Trivy raw lines are captured and re-emitted with `owner`, `repo`, `branch`, and `stream` context.
+- Failure logs include sanitized excerpts such as `stderr_tail`; secrets embedded in HTTPS URLs are redacted.
+
+Examples:
+
+```text
+INFO event="branch_scan_started" owner="alice" repo="demo" branch="main" phase="branch_scan" branch_index=1 branch_total=3
+DEBUG event="trivy_stream" owner="alice" repo="demo" branch="main" phase="trivy" line="INFO Number of language-specific files num=3" stream="stderr"
+```
+
 ### Example
 ```bash
 vulvul-scan \
@@ -87,12 +102,13 @@ vulvul-scan \
   --out out_dir \
   --gh-parallelism 5 \
   --trivy-parallelism 5 \
-  --clear-work-dir
+  --clear-work-dir \
+  --log-level INFO
 ```
 
 ## Python Modules
 - `vulvul_gh_trivy_scanner.get_vuls.get_vuls(repos, gh_parallelism, trivy_parallelism, out_root, clear_work_dir)`
   Returns `(success_repos, failed_repos)` after scanning.
 - DTOs: `models_repo.GHRepository`, `models_vuln.Package`, `models_vuln.Vul`
-- Runner: `trivy_runner.run_trivy_fs(target_dir, output_json)`
+- Runner: `trivy_runner.run_trivy_fs(target_dir, output_json, owner=..., repo=..., branch=...)`
 - GitHub access: `api.GHAccessWithThrottling` (semaphore-controlled permission check and clone hooks)

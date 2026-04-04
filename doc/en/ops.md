@@ -11,8 +11,12 @@
 - `<out>/results` is wiped at start (default base: current directory).
 
 ## Logs
-- If Trivy logs are too verbose, consider future flags in `trivy_runner` such as `--quiet`.
-- Permission, clone, or checkout failures mark repos as failed and emit warnings.
+- Logs are emitted to `stderr`.
+- Use `--log-level INFO` for normal operation. This level is designed to show progress without flooding the terminal.
+- Use `--log-level DEBUG` when you need branch-selection reasons or Trivy raw lines.
+- Trivy raw lines are captured and re-emitted with `owner/repo/branch` context instead of being passed through anonymously.
+- Permission, clone, checkout, or Trivy failures are logged with `ERROR` events and sanitized `stderr_tail` excerpts.
+- Token-like values embedded in HTTPS URLs are redacted before they are logged.
 
 ## Troubleshooting
 - `index.lock` conflicts: branch processing is sequential to avoid them; if one still remains, remove `.git/index.lock` manually.

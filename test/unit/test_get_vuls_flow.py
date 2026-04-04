@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from vulvul_gh_trivy_scanner.get_vuls import get_vuls
+from vulvul_gh_trivy_scanner.logging_utils import configure_logging
 from vulvul_gh_trivy_scanner.models_repo import BranchActivityConfig, GHRepository
 
 
@@ -85,7 +86,7 @@ def _activity_window() -> BranchActivityConfig:
 def test_get_vuls_flow_without_activity_filter(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -145,10 +146,56 @@ def test_get_vuls_flow_without_activity_filter(monkeypatch, tmp_path: Path):
     assert len([c for c in git_calls if "checkout" in c]) == 4
 
 
+def test_get_vuls_logs_repo_and_branch_progress(monkeypatch, tmp_path: Path, capsys):
+    configure_logging("DEBUG")
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output([("main", MAIN_SHA), ("feature", FEATURE_A_SHA)])
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    success, failed = get_vuls(
+        repos=[GHRepository(owner="alice", repo="demo")],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=True,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+
+    captured = capsys.readouterr()
+    assert 'event="branch_selection_summary"' in captured.err
+    assert 'event="repo_scan_started"' in captured.err
+    assert 'event="branch_scan_started"' in captured.err
+    assert 'event="commit_resolved"' in captured.err
+    assert 'event="trivy_json_parsed"' in captured.err
+    assert 'event="branch_scan_succeeded"' in captured.err
+    assert 'event="repo_scan_succeeded"' in captured.err
+    assert 'event="work_dir_cleared"' in captured.err
+
+
 def test_branch_regex_filters_without_activity_filter(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -199,10 +246,64 @@ def test_branch_regex_filters_without_activity_filter(monkeypatch, tmp_path: Pat
     assert not (success[0].out_dir / "feature/X_trivy.json").exists()
 
 
+def test_zero_selected_branches_logs_summary_and_succeeds(monkeypatch, tmp_path: Path, capsys):
+    configure_logging("DEBUG")
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
+        raise AssertionError("trivy should not run when no branches are selected")
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output([("main", MAIN_SHA), ("feature/X", FEATURE_A_SHA)])
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        raise AssertionError("checkout should not run when no branches are selected")
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+
+    repo = GHRepository(
+        owner="alice",
+        repo="demo",
+        all_branches=False,
+        branch_regexes=["release/.*"],
+        scan_default_branch=False,
+    )
+
+    success, failed = get_vuls(
+        repos=[repo],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert success[0].packages == []
+    assert success[0].vulnerabilities == []
+
+    captured = capsys.readouterr()
+    assert 'event="branch_selection_summary"' in captured.err
+    assert 'selected_branch_count=0' in captured.err
+    assert 'event="repo_scan_started"' in captured.err
+    assert 'event="repo_scan_succeeded"' in captured.err
+    assert 'package_count=0' in captured.err
+    assert 'vulnerability_count=0' in captured.err
+
+
 def test_branch_activity_filters_with_history_reachability(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -263,7 +364,7 @@ def test_branch_activity_filters_with_history_reachability(monkeypatch, tmp_path
 def test_scan_default_branch_bypasses_name_and_activity_filters(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -321,7 +422,7 @@ def test_scan_default_branch_bypasses_name_and_activity_filters(monkeypatch, tmp
 def test_scan_default_branch_does_not_duplicate_default_when_normally_selected(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -377,7 +478,7 @@ def test_scan_default_branch_does_not_duplicate_default_when_normally_selected(m
 def test_branch_activity_with_all_branches_preserves_remote_order(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -437,7 +538,7 @@ def test_branch_activity_with_all_branches_preserves_remote_order(monkeypatch, t
 def test_branch_activity_since_only_is_open_ended(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -493,7 +594,7 @@ def test_branch_activity_since_only_is_open_ended(monkeypatch, tmp_path: Path):
 def test_branch_activity_until_only_is_open_ended(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         _write_sample_trivy_json(output_json)
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -559,7 +660,7 @@ def test_clone_failure_is_marked_failed(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _CloneFailureStub)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         raise AssertionError("trivy should not be called when clone failed")
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
@@ -581,7 +682,7 @@ def test_clone_failure_is_marked_failed(monkeypatch, tmp_path: Path):
 def test_branch_metadata_failure_does_not_fallback_to_main(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         raise AssertionError("trivy should not be called when branch metadata cannot be loaded")
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)

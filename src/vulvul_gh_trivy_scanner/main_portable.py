@@ -1,13 +1,15 @@
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
-import sys
+import time
 from pathlib import Path
 
 from .get_vuls import get_vuls
 from .infra import dump_csv
+from .logging_utils import configure_logging, log_event
 from .models_repo import BranchActivityConfig, GHRepository
 
 
@@ -113,7 +115,12 @@ def _load_token_from_env(env_name: str | None) -> str | None:
     value = os.getenv(env_name)
     if value:
         return value
-    print(f"WARN: env var '{env_name}' not set; continuing without token", file=sys.stderr)
+    log_event(
+        logging.WARNING,
+        event="token_env_missing",
+        phase="config",
+        token_env_name=env_name,
+    )
     return None
 
 
@@ -209,11 +216,18 @@ def main() -> None:
     parser.add_argument("--gh-parallelism", type=int, default=4)
     parser.add_argument("--trivy-parallelism", type=int, default=2)
     parser.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default="INFO",
+    )
+    parser.add_argument(
         "--clear-work-dir",
         action="store_true",
         help="Remove each repo work dir after processing to save disk space.",
     )
     args = parser.parse_args()
+    configure_logging(args.log_level)
+    started_at = time.monotonic()
 
     repos_conf_path = Path(args.repos)
     out_base = Path(args.out) if args.out else Path.cwd()
@@ -230,6 +244,23 @@ def main() -> None:
         results_root.mkdir(parents=True, exist_ok=True)
 
     repos = load_repos_from_json(repos_conf_path)
+    log_event(
+        logging.INFO,
+        event="repos_loaded",
+        phase="config",
+        config_path=str(repos_conf_path.resolve()),
+        repo_count=len(repos),
+    )
+    log_event(
+        logging.INFO,
+        event="run_started",
+        phase="run",
+        clear_work_dir=args.clear_work_dir,
+        gh_parallelism=args.gh_parallelism,
+        log_level=args.log_level,
+        repo_count=len(repos),
+        trivy_parallelism=args.trivy_parallelism,
+    )
 
     success_repos, failed_repos = get_vuls(
         repos=repos,
@@ -253,6 +284,7 @@ def main() -> None:
                 }
             )
     dump_csv(packages_rows, results_root / "packages.csv")
+    _log_csv_written("packages", results_root / "packages.csv", len(packages_rows))
 
     vuls_rows = []
     for r in success_repos:
@@ -271,11 +303,28 @@ def main() -> None:
                 }
             )
     dump_csv(vuls_rows, results_root / "vuls.csv")
+    _log_csv_written("vuls", results_root / "vuls.csv", len(vuls_rows))
+    log_event(
+        logging.INFO,
+        event="run_completed",
+        phase="run",
+        duration_ms=int((time.monotonic() - started_at) * 1000),
+        failed_repo_count=len(failed_repos),
+        success_repo_count=len(success_repos),
+        total_package_count=len(packages_rows),
+        total_vulnerability_count=len(vuls_rows),
+    )
 
-    if failed_repos:
-        print("WARN: some repositories failed:")
-        for r in failed_repos:
-            print(f" - {r.owner}/{r.repo}: {r.access_error or 'unknown error'}")
+
+def _log_csv_written(kind: str, path: Path, row_count: int) -> None:
+    log_event(
+        logging.INFO,
+        event="csv_written",
+        phase="output",
+        kind=kind,
+        path=str(path.resolve()),
+        row_count=row_count,
+    )
 
 
 if __name__ == "__main__":

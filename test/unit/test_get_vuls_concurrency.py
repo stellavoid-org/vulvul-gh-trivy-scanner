@@ -23,7 +23,7 @@ class _StubGHAccess:
 def test_clone_runs_concurrently(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _StubGHAccess)
 
-    def fake_run_trivy_fs(target_dir: Path, output_json: Path):
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
         output_json.write_text('{"Results":[]}', encoding="utf-8")
 
     monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)

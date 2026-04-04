@@ -14,7 +14,8 @@ pip install .
 # export REPO_TOKEN="yyy"  # repo token (overrides org token)
 vulvul-scan \
   --repos config/repos.json \
-  --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir
+  --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir \
+  --log-level INFO
 ```
 By default outputs land in `./results`; override with `--out <dir>` to use `<dir>/results`.
 
@@ -28,6 +29,13 @@ By default outputs land in `./results`; override with `--out <dir>` to use `<dir
 ## Outputs
 - `packages.csv`: owner, repo, branch, commit_hash, package, version
 - `vuls.csv`: owner, repo, branch, commit_hash, file_path, vulnerability, package, version, fixed_version
+
+## Logging
+- Application logs are emitted to `stderr`.
+- Default `--log-level INFO` shows progress and summaries per repo and branch.
+- `--log-level DEBUG` additionally shows branch-selection details and Trivy raw lines with `owner/repo/branch` context.
+- Trivy raw output is not passed through anonymously; it is captured and re-emitted with context so parallel scans remain readable.
+- Sensitive values such as tokens embedded in HTTPS URLs are redacted from logged failure excerpts.
 
 ## Config with optional tokens
 ```json

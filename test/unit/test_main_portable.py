@@ -72,9 +72,15 @@ def test_main_portable_outputs_csv(monkeypatch, tmp_path: Path, capsys):
     assert "main,abc" in vuls_csv[1]
     assert "1.1.0" in vuls_csv[1]
 
-    captured = capsys.readouterr().out
-    assert "WARN" in captured
-    assert "bad" in captured
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert 'event="run_started"' in captured.err
+    assert 'event="repos_loaded"' in captured.err
+    assert 'event="csv_written"' in captured.err
+    assert 'kind="packages"' in captured.err
+    assert 'kind="vuls"' in captured.err
+    assert 'event="run_completed"' in captured.err
+    assert 'failed_repo_count=1' in captured.err
 
 
 def test_main_portable_outputs_csv_default_out(monkeypatch, tmp_path: Path):
@@ -169,6 +175,51 @@ def test_repo_token_overrides_org(monkeypatch, tmp_path: Path, capsys):
     assert repo.token_env_name == "REPO_TOKEN"
     captured = capsys.readouterr()
     assert "ORG_TOKEN" not in captured.err
+
+
+def test_main_portable_logs_missing_token_env(monkeypatch, tmp_path: Path, capsys):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "repos": {
+                    "alice": {
+                        "org_token_name": "ORG_TOKEN",
+                        "repos": ["repo1"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_get_vuls(*_, **__):
+        return [], []
+
+    monkeypatch.setattr(main_portable, "get_vuls", fake_get_vuls)
+    monkeypatch.setattr(sys, "argv", ["prog", "--repos", str(config_path)])
+
+    main_portable.main()
+
+    captured = capsys.readouterr()
+    assert 'event="token_env_missing"' in captured.err
+    assert 'token_env_name="ORG_TOKEN"' in captured.err
+
+
+def test_main_portable_rejects_invalid_log_level(monkeypatch, tmp_path: Path):
+    config_path = tmp_path / "repos.json"
+    config_path.write_text(json.dumps({"alice": ["demo"]}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prog", "--repos", str(config_path), "--log-level", "debug"],
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        main_portable.main()
+
+    assert excinfo.value.code == 2
 
 
 def test_branch_config_parsing(monkeypatch, tmp_path: Path):
