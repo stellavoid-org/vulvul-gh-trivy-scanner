@@ -10,8 +10,8 @@ Scan multiple GitHub repositories with Trivy and flatten all packages and vulner
 ```bash
 pip install .
 # Tokens (optional, repo token overrides org token, no fallback if missing)
-# export ORG_TOKEN="xxx"
-# export REPO_TOKEN="yyy"
+# export ORG_TOKEN="xxx"   # org token
+# export REPO_TOKEN="yyy"  # repo token (overrides org token)
 vulvul-scan \
   --repos config/repos.json \
   --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir

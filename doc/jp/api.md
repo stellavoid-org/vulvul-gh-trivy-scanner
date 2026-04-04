@@ -79,6 +79,8 @@ export REPO_TOKEN="repo-pat"
 - repo-level の `branch_activity` object は owner-level object を丸ごと置き換える
 - object の deep merge はしない
 
+トークンなしの場合: RESTは叩かず `git ls-remote` で存在/権限を確認。クレデンシャルヘルパーやSSHでアクセス可能ならそのままclone。権限が無ければstderrを出しつつ該当リポをスキップ。
+
 ### 出力ファイル
 - `packages.csv`: `owner,repo,branch,commit_hash,package,version`
 - `vuls.csv`: `owner,repo,branch,commit_hash,file_path,vulnerability,package,version,fixed_version`
