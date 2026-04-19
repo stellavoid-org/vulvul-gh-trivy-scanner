@@ -3,11 +3,16 @@
 ## CLI: `vulvul-scan`
 Provided via Poetry console_scripts. Calls `vulvul_gh_trivy_scanner.main_portable.main`.
 
+### Runtime prerequisites
+- Docker is required.
+- Host Trivy is not required and is not used by the app.
+- No user-facing `trivy.yaml` is required.
+
 ### Arguments
 - `--repos` (required): Path to repos JSON (owner -> [repo, ...])
 - `--out` (optional, default current dir): Base output directory. `<out>/results` is cleared and used for CSVs and artifacts.
 - `--gh-parallelism` (optional, default 4): Parallelism for GitHub permission checks and clones.
-- `--trivy-parallelism` (optional, default 2): Parallelism across repositories for scanning (branches within a repo are sequential).
+- `--trivy-parallelism` (optional, default 2): Parallelism across repositories for scanning. In Phase 1 this is also approximately the maximum number of concurrent Trivy containers after DB warm-up (branches within a repo remain sequential).
 - `--clear-work-dir` (flag): Remove cloned work dirs after processing.
 - `--log-level` (optional, default `INFO`): One of `DEBUG`, `INFO`, `WARNING`, `ERROR`.
 
@@ -51,6 +56,33 @@ export REPO_TOKEN="repo-pat"
 ```
 Legacy form (`"owner": ["repo1", ...]`) is still accepted.
 
+### Internal Trivy runtime
+The Trivy runtime is intentionally fixed by the application in Phase 1.
+
+- Docker image: `aquasec/trivy:0.69.3`
+- Runtime policy location: internal Python code, not a user-managed config file
+- DB warm-up: one serialized `image --download-db-only` run after permission checks and before any clone or repo scans
+- Branch scan mode: `fs --skip-db-update --scanners vuln --list-all-pkgs`
+- Scanner scope: `vuln` only
+- Unfixed vulnerability handling: included by default because the app does not enable `--ignore-unfixed`
+- Default skipped directories:
+  - `.git`
+  - `node_modules`
+  - `.venv`
+  - `venv`
+  - `.tox`
+  - `.pytest_cache`
+  - `.mypy_cache`
+  - `.ruff_cache`
+  - `dist`
+  - `build`
+
+Operational meaning:
+- DB update responsibility is centralized in the warm-up phase.
+- Branch scan workers do not attempt DB updates.
+- Empty or cleared cache volumes will trigger DB download during warm-up, not during branch scans.
+- Installed-package runs do not depend on any repo-local Trivy config file.
+
 ### Branch selection config
 - `all_branches=true`: every remote branch is eligible by name.
 - `all_branches=false`: only branches matching `branch_regexes` are eligible by name.
@@ -83,7 +115,7 @@ Inheritance:
 
 ### Logging behavior
 - Logs are emitted to `stderr`. CSVs and JSON artifacts are written to files only.
-- Default `INFO` shows run start/end, branch-selection summaries, repo scan progress, branch scan progress, cleanup, and CSV output summaries.
+- Default `INFO` shows run start/end, DB warm-up, branch-selection summaries, repo scan progress, branch scan progress, cleanup, and CSV output summaries.
 - `DEBUG` additionally shows branch-by-branch selection decisions, commit resolution, parse counts, and Trivy raw stream lines.
 - Trivy raw lines are captured and re-emitted with `owner`, `repo`, `branch`, and `stream` context.
 - Failure logs include sanitized excerpts such as `stderr_tail`; secrets embedded in HTTPS URLs are redacted.
@@ -110,5 +142,6 @@ vulvul-scan \
 - `vulvul_gh_trivy_scanner.get_vuls.get_vuls(repos, gh_parallelism, trivy_parallelism, out_root, clear_work_dir)`
   Returns `(success_repos, failed_repos)` after scanning.
 - DTOs: `models_repo.GHRepository`, `models_vuln.Package`, `models_vuln.Vul`
+- Warm-up: `trivy_runner.warmup_trivy_vuln_db()`
 - Runner: `trivy_runner.run_trivy_fs(target_dir, output_json, owner=..., repo=..., branch=...)`
 - GitHub access: `api.GHAccessWithThrottling` (semaphore-controlled permission check and clone hooks)

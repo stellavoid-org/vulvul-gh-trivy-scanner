@@ -9,6 +9,7 @@ Scan multiple GitHub repositories with Trivy and flatten all packages and vulner
 ## Quickstart
 ```bash
 pip install .
+# Docker is required. Host Trivy installation is not used.
 # Tokens (optional, repo token overrides org token, no fallback if missing)
 # export ORG_TOKEN="xxx"   # org token
 # export REPO_TOKEN="yyy"  # repo token (overrides org token)
@@ -18,6 +19,15 @@ vulvul-scan \
   --log-level INFO
 ```
 By default outputs land in `./results`; override with `--out <dir>` to use `<dir>/results`.
+
+## Runtime
+- Docker is required. The application runs Trivy through `aquasec/trivy:0.69.3`.
+- Host Trivy is not required and is ignored even if installed.
+- After permission checks and before any clone or branch scan work, the app performs one serialized Trivy DB warm-up. Each scan then uses `--skip-db-update`.
+- Scanner scope is `vuln` only. `secret` and `misconfig` are intentionally disabled.
+- Trivy runtime policy is internal to the app. Users are not expected to provide or edit a raw `trivy.yaml`.
+- Unfixed vulnerabilities remain included by default because the app does not enable `--ignore-unfixed`.
+- Default skipped directories are `.git`, `node_modules`, `.venv`, `venv`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `dist`, and `build`.
 
 ## Structure
 - `src/vulvul_gh_trivy_scanner/`: implementation (DTOs, Trivy runner, GitHub access, CLI)
@@ -32,6 +42,7 @@ By default outputs land in `./results`; override with `--out <dir>` to use `<dir
 
 ## Logging
 - Application logs are emitted to `stderr`.
+- Trivy DB warm-up is logged separately from per-branch scans.
 - Default `--log-level INFO` shows progress and summaries per repo and branch.
 - `--log-level DEBUG` additionally shows branch-selection details and Trivy raw lines with `owner/repo/branch` context.
 - Trivy raw output is not passed through anonymously; it is captured and re-emitted with context so parallel scans remain readable.

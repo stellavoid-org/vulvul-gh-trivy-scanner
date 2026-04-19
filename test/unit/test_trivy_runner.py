@@ -8,7 +8,57 @@ from vulvul_gh_trivy_scanner import trivy_runner
 from vulvul_gh_trivy_scanner.logging_utils import configure_logging
 
 
-def test_run_trivy_fs_builds_command(monkeypatch, tmp_path: Path, capsys):
+def test_warmup_trivy_vuln_db_builds_command(monkeypatch, capsys):
+    configure_logging("DEBUG")
+    calls = []
+
+    def fake_run_checked_capture(cmd, *, env=None, timeout=None):
+        calls.append((cmd, env, timeout))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(trivy_runner, "run_checked_capture", fake_run_checked_capture)
+
+    trivy_runner.warmup_trivy_vuln_db()
+
+    assert calls, "run_checked_capture should be called"
+    cmd, env, timeout = calls[0]
+    assert cmd[:3] == ["docker", "run", "--rm"]
+    assert "-v" in cmd
+    assert "trivy-cache:/root/.cache" in cmd
+    assert "aquasec/trivy:0.69.3" in cmd
+    assert "image" in cmd
+    assert "--download-db-only" in cmd
+    assert "--no-progress" in cmd
+    assert env is None
+    assert timeout == 300
+
+    captured = capsys.readouterr()
+    assert 'event="trivy_db_warmup_started"' in captured.err
+    assert 'event="trivy_db_warmup_succeeded"' in captured.err
+
+
+def test_warmup_trivy_vuln_db_logs_failure(monkeypatch, capsys):
+    configure_logging("DEBUG")
+
+    def fake_run_checked_capture(cmd, *, env=None, timeout=None):
+        raise subprocess.CalledProcessError(
+            1,
+            cmd,
+            output="",
+            stderr="line-1\nline-2\n",
+        )
+
+    monkeypatch.setattr(trivy_runner, "run_checked_capture", fake_run_checked_capture)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        trivy_runner.warmup_trivy_vuln_db()
+
+    captured = capsys.readouterr()
+    assert 'event="trivy_db_warmup_failed"' in captured.err
+    assert 'stderr_tail=["line-1", "line-2"]' in captured.err
+
+
+def test_run_trivy_fs_builds_docker_command(monkeypatch, tmp_path: Path, capsys):
     configure_logging("DEBUG")
     calls = []
 
@@ -42,10 +92,29 @@ def test_run_trivy_fs_builds_command(monkeypatch, tmp_path: Path, capsys):
     assert out.parent.exists()
     assert calls, "stream_command_lines should be called"
     cmd, env, timeout, stderr_tail_limit = calls[0]
-    assert cmd[:3] == ["trivy", "fs", "--format"]
+    assert cmd[:3] == ["docker", "run", "--rm"]
+    assert f"{target.resolve()}:/work:ro" in cmd
+    assert "-w" in cmd
+    assert "/work" in cmd
+    assert f"{out.parent.resolve()}:/out" in cmd
+    assert "trivy-cache:/root/.cache" in cmd
+    assert "aquasec/trivy:0.69.3" in cmd
+    assert "fs" in cmd
+    assert "--config" not in cmd
+    assert all("trivy.yaml" not in part for part in cmd)
+    assert "--skip-db-update" in cmd
+    assert "--format" in cmd
+    assert "json" in cmd
+    assert "--output" in cmd
+    assert "/out/trivy.json" in cmd
     assert "--list-all-pkgs" in cmd
-    assert str(target) in cmd
-    assert env.get("TRIVY_NON_INTERACTIVE") == "true"
+    assert "--scanners" in cmd
+    assert "vuln" in cmd
+    assert "--ignore-unfixed" not in cmd
+    assert "--no-progress" in cmd
+    assert "--skip-dirs" in cmd
+    assert "." == cmd[-1]
+    assert env is None
     assert timeout == 300
     assert stderr_tail_limit == 20
 

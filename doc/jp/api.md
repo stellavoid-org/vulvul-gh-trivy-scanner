@@ -3,11 +3,16 @@
 ## CLI: `vulvul-scan`
 Poetryのコンソールスクリプト設定で提供されるエントリ。内部で `vulvul_gh_trivy_scanner.main_portable.main` を呼び出します。
 
+### 実行前提
+- Docker が必要です。
+- ホストに Trivy があってもこのアプリは使いません。
+- ユーザ向けの `trivy.yaml` は不要です。
+
 ### 引数
 - `--repos` (必須): リポ一覧JSONへのパス（owner -> [repo, ...]）
 - `--out` (省略可, default カレントディレクトリ): ベース出力ディレクトリ。`<out>/results` をクリアして利用。
 - `--gh-parallelism` (省略可, default 4): 権限確認とcloneの並列度。
-- `--trivy-parallelism` (省略可, default 2): リポ単位スキャンの並列度（リポ内ブランチは逐次）。
+- `--trivy-parallelism` (省略可, default 2): リポ単位スキャンの並列度。第1段階では、DB warm-up 完了後に同時起動される Trivy コンテナ数の上限にほぼ対応します（リポ内ブランチは逐次）。
 - `--clear-work-dir` (flag): 各リポ処理後に作業ツリーを削除。
 - `--log-level` (省略可, default `INFO`): `DEBUG`, `INFO`, `WARNING`, `ERROR` のいずれか。
 
@@ -53,6 +58,33 @@ export REPO_TOKEN="repo-pat"
 
 トークンなしの場合: RESTは叩かず `git ls-remote` で存在と権限を確認します。クレデンシャルヘルパーやSSHでアクセス可能ならそのままcloneされ、権限が無ければ stderr にエラーログを出しつつ該当リポをスキップします。
 
+### 内部 Trivy 実行仕様
+第1段階では、Trivy 実行方式はアプリ側で固定します。
+
+- Docker image: `aquasec/trivy:0.69.3`
+- 実行ポリシーの所在: ユーザ管理の設定ファイルではなく、アプリ内部の Python コード
+- DB warm-up: 権限確認後、clone や並列 scan を始める前に `image --download-db-only` を 1 回だけ直列実行
+- branch scan: `fs --skip-db-update --scanners vuln --list-all-pkgs`
+- scanner 範囲: `vuln` のみ
+- unfixed vulnerability の扱い: `--ignore-unfixed` を有効にしないため既定で含める
+- 既定の skip dirs:
+  - `.git`
+  - `node_modules`
+  - `.venv`
+  - `venv`
+  - `.tox`
+  - `.pytest_cache`
+  - `.mypy_cache`
+  - `.ruff_cache`
+  - `dist`
+  - `build`
+
+運用上の意味:
+- DB 更新責務は warm-up フェーズに寄せる
+- branch scan worker は DB 更新を試みない
+- cache volume を消した直後の run では、DB download は warm-up 時にだけ起こる
+- install 済み package を別ディレクトリから実行しても、repo ローカルの Trivy 設定ファイル配置には依存しない
+
 ### ブランチ選定設定
 - `all_branches=true`: 全 remote branch が名前条件の候補
 - `all_branches=false`: `branch_regexes` に一致した branch だけが名前条件の候補
@@ -86,7 +118,7 @@ export REPO_TOKEN="repo-pat"
 
 ### ログの挙動
 - ログは `stderr` に出力します。CSV や JSON 成果物はファイルへ書き込みます。
-- 既定の `INFO` では、実行開始/終了、branch 選定 summary、repo scan、branch scan、cleanup、CSV 出力 summary を表示します。
+- 既定の `INFO` では、実行開始/終了、DB warm-up、branch 選定 summary、repo scan、branch scan、cleanup、CSV 出力 summary を表示します。
 - `DEBUG` では、branch ごとの選定理由、commit hash 解決、parse 件数、Trivy の raw stream line も表示します。
 - Trivy の raw line は Python 側で捕捉し、`owner`, `repo`, `branch`, `stream` を付けて再出力します。
 - failure log の `stderr_tail` などには sanitize を適用し、HTTPS URL に含まれる token は redact します。
@@ -113,5 +145,6 @@ vulvul-scan \
 - `vulvul_gh_trivy_scanner.get_vuls.get_vuls(repos, gh_parallelism, trivy_parallelism, out_root, clear_work_dir)`
   - GHRepositoryのリストを受け取り、成功リポ/失敗リポを返す
 - DTO: `models_repo.GHRepository`, `models_vuln.Package`, `models_vuln.Vul`
+- DB warm-up: `trivy_runner.warmup_trivy_vuln_db()`
 - 実行ラッパ: `trivy_runner.run_trivy_fs(target_dir, output_json, owner=..., repo=..., branch=...)`
 - GitHubアクセス: `api.GHAccessWithThrottling`（権限確認とcloneの並列制御フック）

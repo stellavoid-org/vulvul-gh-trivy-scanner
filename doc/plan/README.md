@@ -1,11 +1,4 @@
-# Plan Docs
+# Plans
 
-このディレクトリは、未実装または着手前の改修計画を仕様として固定するための置き場です。
-
-目的:
-- スコープを固定する
-- 実装順を固定する
-- テストと確認手順を固定する
-
-エントリ:
-- `logging-remediation/`: Python アプリログと Trivy ターミナルログの是正計画
+- [Trivy Container Phase 1](trivy-container-phase1/README.md)
+- [Trivy Runtime Internalization](trivy-runtime-internalization/README.md)

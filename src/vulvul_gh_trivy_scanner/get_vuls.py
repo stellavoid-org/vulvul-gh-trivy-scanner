@@ -17,7 +17,7 @@ from .logging_utils import log_event, sanitize_lines
 from .models_repo import BranchActivityConfig, GHRepository
 from .models_vuln import Package, Vul
 from .subprocess_utils import tail_lines
-from .trivy_runner import run_trivy_fs
+from .trivy_runner import TrivyRuntimeError, run_trivy_fs, warmup_trivy_vuln_db
 
 
 @dataclass(frozen=True)
@@ -195,6 +195,15 @@ def get_vuls(
 
     accessible = [r for r in repos if r.is_accessible]
     failed: List[GHRepository] = [r for r in repos if not r.is_accessible]
+
+    if accessible:
+        try:
+            warmup_trivy_vuln_db()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, TrivyRuntimeError):
+            for repo in accessible:
+                repo.mark_inaccessible("trivy db warm-up failed")
+            failed.extend(accessible)
+            return [], failed
 
     asyncio.run(_process_clone(accessible, gh_access, base_work_dir))
 
@@ -579,8 +588,8 @@ def _scan_branches_sync(repo: GHRepository, branches: List[str]) -> None:
                 package_count=len(pkgs),
                 vulnerability_count=len(vuls),
             )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            repo.mark_inaccessible(f"branch checkout failed: {branch}: {exc}")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, TrivyRuntimeError) as exc:
+            repo.mark_inaccessible(f"branch scan failed: {branch}: {exc}")
             log_event(
                 logging.ERROR,
                 event="branch_scan_failed",

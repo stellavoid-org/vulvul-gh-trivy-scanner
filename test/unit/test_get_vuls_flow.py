@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 from vulvul_gh_trivy_scanner.get_vuls import get_vuls
@@ -144,6 +145,117 @@ def test_get_vuls_flow_without_activity_filter(monkeypatch, tmp_path: Path):
     assert any("for-each-ref" in cmd for cmd in check_output_calls)
     assert not any("rev-list" in cmd for cmd in check_output_calls)
     assert len([c for c in git_calls if "checkout" in c]) == 4
+
+
+def test_get_vuls_warms_db_once_before_clone_and_scans(monkeypatch, tmp_path: Path):
+    events = []
+
+    class _OrderedStubGHAccess:
+        def __init__(self, *_, **__):
+            pass
+
+        async def get_permissions(self, repo: GHRepository):
+            events.append(("permissions", repo.repo))
+            repo.mark_accessible()
+
+        async def clone(self, repo: GHRepository, base_work_dir: Path):
+            events.append(("clone", repo.repo))
+            repo.work_dir = base_work_dir / f"{repo.owner}__{repo.repo}"
+            repo.work_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _OrderedStubGHAccess)
+
+    def fake_warmup(timeout_sec: int = 300):
+        events.append(("warmup", timeout_sec))
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
+        events.append(("scan", branch))
+        _write_sample_trivy_json(output_json)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.warmup_trivy_vuln_db", fake_warmup)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    def fake_run(cmd, check, capture_output=False, text=False, env=None, timeout=None):
+        return type("R", (), {"stdout": ""})()
+
+    def fake_check_output(cmd, text=False, env=None, timeout=None):
+        if "for-each-ref" in cmd:
+            return _for_each_ref_output(
+                [
+                    ("main", MAIN_SHA),
+                    ("feature", FEATURE_A_SHA),
+                ]
+            )
+        if "rev-list" in cmd:
+            raise AssertionError("rev-list should not be called when branch_activity is not set")
+        if "rev-parse" in cmd:
+            return "abc123\n"
+        return ""
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.run", fake_run)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.subprocess.check_output", fake_check_output)
+
+    success, failed = get_vuls(
+        repos=[GHRepository(owner="alice", repo="demo")],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert failed == []
+    assert len(success) == 1
+    assert events == [
+        ("permissions", "demo"),
+        ("warmup", 300),
+        ("clone", "demo"),
+        ("scan", "main"),
+        ("scan", "feature"),
+    ]
+
+
+def test_get_vuls_aborts_before_clone_when_db_warmup_fails(monkeypatch, tmp_path: Path):
+    clone_calls = []
+
+    class _CloneTrackingStub:
+        def __init__(self, *_, **__):
+            pass
+
+        async def get_permissions(self, repo: GHRepository):
+            repo.mark_accessible()
+
+        async def clone(self, repo: GHRepository, base_work_dir: Path):
+            clone_calls.append(repo.repo)
+            repo.work_dir = base_work_dir / f"{repo.owner}__{repo.repo}"
+            repo.work_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.GHAccessWithThrottling", _CloneTrackingStub)
+
+    def fake_warmup(timeout_sec: int = 300):
+        raise subprocess.CalledProcessError(1, ["docker", "run"], stderr="db warmup failed")
+
+    def fake_run_trivy_fs(target_dir: Path, output_json: Path, *, owner: str, repo: str, branch: str, timeout_sec: int = 300):
+        raise AssertionError("repo scans must not start when db warm-up fails")
+
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.warmup_trivy_vuln_db", fake_warmup)
+    monkeypatch.setattr("vulvul_gh_trivy_scanner.get_vuls.run_trivy_fs", fake_run_trivy_fs)
+
+    success, failed = get_vuls(
+        repos=[GHRepository(owner="alice", repo="demo")],
+        gh_parallelism=1,
+        trivy_parallelism=1,
+        out_root=tmp_path,
+        clear_work_dir=False,
+    )
+
+    assert success == []
+    assert len(failed) == 1
+    assert failed[0].owner == "alice"
+    assert failed[0].repo == "demo"
+    assert failed[0].is_accessible is False
+    assert "warm-up" in (failed[0].access_error or "")
+    assert clone_calls == []
+    assert list((tmp_path / "work").iterdir()) == []
 
 
 def test_get_vuls_logs_repo_and_branch_progress(monkeypatch, tmp_path: Path, capsys):
