@@ -3,7 +3,7 @@
 このツールの概要とドキュメント一覧です。詳細は各ファイルを参照してください。
 
 ## 目的
-GitHub上の複数リポを `trivy fs --list-all-pkgs` で走査し、全パッケージと脆弱性をCSVへ集約します。ローカル実行とGitHub Actions実行の両方を想定しています。
+GitHub上の複数リポを Trivy の filesystem scan で走査し、全パッケージと脆弱性をCSVへ集約します。ローカル実行とGitHub Actions実行の両方を想定しています。
 
 ## 主要ドキュメント
 - `api.md` : CLIインタフェース、引数、出力ファイル仕様、設定ファイル形式。
@@ -15,9 +15,18 @@ GitHub上の複数リポを `trivy fs --list-all-pkgs` で走査し、全パッ�
 ## 手早い使い方
 ```bash
 pip install .
+# Docker が必要です。ホストの Trivy は使いません。
 vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir --log-level INFO
 ```
 `--out` を省略すると `./results` に出力されます。指定した場合は `<out>/results` 配下に成果物が置かれます。
+
+## 実行方式の要点
+- Trivy は Docker コンテナ `aquasec/trivy:0.69.3` で実行します。
+- 権限確認の後、clone や branch scan を始める前に DB warm-up を 1 回だけ直列で行います。その後の branch scan は `--skip-db-update` で動きます。
+- scanner は `vuln` のみです。
+- unfixed vulnerability は既定で含めます。アプリは `--ignore-unfixed` を有効にしません。
+- 既定の skip dirs は `.git`, `node_modules`, `.venv`, `venv`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `dist`, `build` です。
+- Trivy 実行ポリシーはアプリ内部に固定し、ユーザ向けの `trivy.yaml` は持ちません。
 
 ## 出力
 - `results/packages.csv` : owner/repo/branch/commit/パッケージ/バージョン
@@ -68,6 +77,7 @@ vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-p
 ## ログの概要
 - ログは `stderr` に出力されます。
 - 既定の `INFO` は通常運用向けで、repo / branch の進行と要約を表示します。
+- Trivy DB warm-up は branch scan とは別 event で記録されます。
 - `DEBUG` では branch 選定理由と Trivy の raw line も見えます。
 - Trivy の line は `owner/repo/branch` 付きで再出力されるため、並列実行でも読めます。
 

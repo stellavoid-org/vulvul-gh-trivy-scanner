@@ -79,6 +79,9 @@ Rules:
 - `work_dir_cleared`
 
 ### Trivy
+- `trivy_db_warmup_started`
+- `trivy_db_warmup_succeeded`
+- `trivy_db_warmup_failed`
 - `trivy_started`
 - `trivy_stream`
 - `trivy_succeeded`
@@ -110,10 +113,13 @@ Rules:
 | `checkout_succeeded` | DEBUG | `checkout` | `duration_ms`, `work_dir` |
 | `checkout_failed` | ERROR | `checkout` | `duration_ms`, `reason`, `stderr_tail`, `work_dir` |
 | `commit_resolved` | DEBUG | `branch_scan` | `commit_hash` |
+| `trivy_db_warmup_started` | INFO | `trivy_db_warmup` | `cache_volume`, `image`, `timeout_sec` |
+| `trivy_db_warmup_succeeded` | INFO | `trivy_db_warmup` | `cache_volume`, `duration_ms`, `image` |
+| `trivy_db_warmup_failed` | ERROR | `trivy_db_warmup` | `cache_volume`, `duration_ms`, `exit_code`, `image`, `reason`, `stderr_tail` |
 | `trivy_started` | DEBUG | `trivy` | `output_json`, `target_dir`, `timeout_sec` |
 | `trivy_stream` | DEBUG | `trivy` | `line`, `stream` |
 | `trivy_succeeded` | DEBUG | `trivy` | `duration_ms`, `output_json`, `target_dir` |
-| `trivy_failed` | ERROR | `trivy` | `duration_ms`, `exit_code`, `output_json`, `stderr_tail`, `target_dir` |
+| `trivy_failed` | ERROR | `trivy` | `duration_ms`, `exit_code`, `output_json`, `reason`, `stderr_tail`, `target_dir` |
 | `trivy_json_parsed` | DEBUG | `parse` | `package_count`, `vulnerability_count` |
 | `work_dir_cleared` | INFO | `cleanup` | `path` |
 | `csv_written` | INFO | `output` | `kind`, `path`, `row_count` |
@@ -121,6 +127,7 @@ Rules:
 
 ## Operational Notes
 - `INFO` should be sufficient for routine runs
+- DB warm-up events appear before repo scan events
 - `DEBUG` is intended for debugging, not day-to-day monitoring
 - Branch selection summaries are emitted even when zero branches are selected
 - Repo scan start/end events are emitted even when zero branches are selected

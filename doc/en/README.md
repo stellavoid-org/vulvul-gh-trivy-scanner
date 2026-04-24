@@ -3,7 +3,7 @@
 High-level documentation index. See other files in this directory for details.
 
 ## Purpose
-Scan multiple GitHub repositories with `trivy fs --list-all-pkgs`, then aggregate packages and vulnerabilities into CSV outputs. Designed for both local (portable) execution and GitHub Actions.
+Scan multiple GitHub repositories with Trivy filesystem scans, then aggregate packages and vulnerabilities into CSV outputs. Designed for both local (portable) execution and GitHub Actions.
 
 ## Key documents
 - `api.md`: CLI interface, arguments, outputs, config format.
@@ -15,9 +15,18 @@ Scan multiple GitHub repositories with `trivy fs --list-all-pkgs`, then aggregat
 ## Quick usage
 ```bash
 pip install .
+# Docker is required. Host Trivy installation is not used.
 vulvul-scan --repos config/repos.json --out results --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir --log-level INFO
 ```
 If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will contain the `results/` subdir for CSVs and artifacts.
+
+## Runtime summary
+- Trivy runs through `aquasec/trivy:0.69.3` in Docker.
+- After permission checks and before any clone or branch scan work, the run performs one serialized DB warm-up. Branch scans then use `--skip-db-update`.
+- Scanner scope is `vuln` only.
+- Unfixed vulnerabilities remain included by default because the app does not enable `--ignore-unfixed`.
+- Default skipped directories are `.git`, `node_modules`, `.venv`, `venv`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `dist`, and `build`.
+- The Trivy runtime policy is internal to the app. Users do not provide a separate `trivy.yaml`.
 
 ## Outputs
 - `results/packages.csv`: owner/repo/branch/commit/package/version
@@ -68,6 +77,7 @@ If `--out` is omitted, outputs go to `./results`. Any path given to `--out` will
 ## Logging summary
 - Logs are written to `stderr`.
 - `INFO` is the default and is intended for normal operation.
+- Trivy DB warm-up is logged separately from branch scans.
 - `DEBUG` additionally shows per-branch selection reasons and Trivy raw stream lines.
 - Trivy lines are re-emitted with `owner/repo/branch` context so parallel runs remain understandable.
 

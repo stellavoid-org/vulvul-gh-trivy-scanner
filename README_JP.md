@@ -9,12 +9,22 @@ GitHub上の複数リポをTrivyでスキャンし、全パッケージと脆弱
 ## クイックスタート
 ```bash
 pip install .
+# Docker が必要です。ホストの Trivy は使いません。
 vulvul-scan \
   --repos config/repos.json \
   --gh-parallelism 4 --trivy-parallelism 2 --clear-work-dir \
   --log-level INFO
 ```
 `--out` 未指定時はカレント直下の `./results` に出力されます。指定した場合は `<out>/results` 配下に成果物が置かれます。
+
+## 実行時の前提
+- Docker が必要です。Trivy は `aquasec/trivy:0.69.3` のコンテナで実行します。
+- ホストに Trivy が入っていても使いません。
+- 権限確認の後、clone や branch scan を始める前に Trivy DB warm-up を 1 回だけ直列で行います。その後の各 scan は `--skip-db-update` で走らせます。
+- scanner は `vuln` のみです。`secret` と `misconfig` は無効です。
+- Trivy 実行ポリシーはアプリ内部で管理します。ユーザが raw な `trivy.yaml` を用意したり編集したりする必要はありません。
+- unfixed vulnerability は既定で含めます。アプリは `--ignore-unfixed` を有効にしません。
+- 既定の skip dirs は `.git`, `node_modules`, `.venv`, `venv`, `.tox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `dist`, `build` です。
 
 ## リポ構成
 - `src/vulvul_gh_trivy_scanner/` : 実装（DTO、Trivyラッパ、GitHubアクセス、CLIエントリ）
@@ -29,6 +39,7 @@ vulvul-scan \
 
 ## ログ
 - アプリケーションログは `stderr` に出力されます。
+- Trivy DB warm-up は branch scan とは別 event で記録されます。
 - 既定の `--log-level INFO` では、repo 単位・branch 単位の進行と要約を表示します。
 - `--log-level DEBUG` では、branch 選定理由と Trivy の raw line も `owner/repo/branch` 付きで表示します。
 - Trivy の出力は匿名のまま端末へ垂れ流さず、Python 側で捕捉して context を付けて再出力します。

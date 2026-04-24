@@ -66,3 +66,39 @@ Status:
 - 通常運用では `INFO` で十分読める。
 - 深い調査が必要なときだけ `DEBUG` を使えばよい。
 - 失敗 excerpt は有用性を保ちつつ、token 漏えいを避けられる。
+
+## Dockerized Trivy With Serialized DB Warm-Up
+
+Status:
+- Adopted
+
+背景:
+- 長期運用では、Trivy 実行をホストバイナリに依存させるより、既知の Docker image に固定した方が再現性と保守性が高い。
+- shared Docker cache volume を使うと、run をまたいで DB download を再利用できる。
+- ただし空の shared cache に対して Trivy を並列起動すると、DB 更新が重複したり起動が不安定になりうる。
+
+判断:
+- Trivy は Docker 経由で `aquasec/trivy:0.69.3` を使う。
+- 権限確認後、clone や並列 repo scan の前に、DB warm-up を 1 回だけ直列で行う。
+- warm-up は `image --download-db-only` で実行する。
+- branch scan worker は `fs --skip-db-update` を強制する。
+- 第1段階の scanner は `vuln` のみに限定する。
+- repo ローカルの `trivy.yaml` を要求せず、Trivy 実行ポリシーはアプリコードで持つ。
+
+実装の形:
+- Docker runtime 設定は Trivy runner 層に寄せる。
+- warm-up と branch scan の両方で shared cache volume を mount する。
+- DB warm-up は repo 個別ではなく run 全体の前処理として扱う。
+- repo / branch の実行単位は変えない。
+
+不採用とした案:
+- ホスト Trivy バイナリを使う方法: 再現性が落ち、実行環境差分が増える。
+- worker ごとに DB 更新要否を判断させる方法: update 競合や重複作業が起こりやすい。
+- DB expiry をアプリ側で直接読む方法: 正しさに対する利得が小さいわりに保守コストが増える。
+- ユーザ管理の `trivy.yaml` を前提にする方法: install 済み package 実行時に path 依存と packaging 依存を生みやすい。
+
+運用上の意味:
+- ホストの Trivy インストール有無は重要ではなくなる。
+- cache volume を消した直後の初回 run では、warm-up 中に DB download が起こりうる。
+- 通常経路の branch scan では DB update message が出ない想定になる。
+- install 済み package を別ディレクトリから実行しても、repo 直下の設定ファイル配置には依存しない。

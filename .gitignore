@@ -209,3 +209,5 @@ __marimo__/
 results/
 config/repos.json
 poetry.lock
+
+doc/plan/

@@ -66,3 +66,39 @@ Operational consequences:
 - Normal runs are readable at `INFO`.
 - Deep debugging is available at `DEBUG` without changing scan behavior.
 - Failure excerpts remain useful while avoiding accidental token disclosure.
+
+## Dockerized Trivy With Serialized DB Warm-Up
+
+Status:
+- Adopted
+
+Why this exists:
+- Long-term maintenance is easier when Trivy execution is pinned to a known Docker image instead of depending on host-installed binaries.
+- A shared Docker cache volume avoids repeated DB downloads across runs.
+- Empty shared cache plus parallel Trivy startup can cause duplicated DB work and unstable startup behavior.
+
+Decision:
+- Run Trivy through Docker using `aquasec/trivy:0.69.3`.
+- Add one serialized DB warm-up phase after permission checks and before clone or parallel repo scans.
+- Execute warm-up as `image --download-db-only`.
+- Force branch scan workers to use `fs --skip-db-update`.
+- Limit Phase 1 scanner scope to `vuln`.
+- Keep Trivy runtime policy in application code instead of requiring a repo-local `trivy.yaml`.
+
+Implementation shape:
+- Keep Docker runtime settings in the Trivy runner layer.
+- Mount a shared cache volume for both warm-up and branch scans.
+- Treat DB warm-up as a run-level prerequisite rather than a per-repo behavior.
+- Continue to keep repo/branch scan units unchanged.
+
+Why not other approaches:
+- Host Trivy binary: reduces reproducibility and increases environment drift.
+- Let every worker decide whether to update the DB: duplicates work and risks update races.
+- App-side expiry parsing: adds maintenance cost without improving correctness enough to justify the complexity.
+- User-managed `trivy.yaml`: creates packaging and path-coupling problems for installed-package runs.
+
+Operational consequences:
+- Host Trivy installation no longer matters.
+- The first run after clearing the cache volume may download the DB during warm-up.
+- Branch scans should not emit DB update messages in the normal path.
+- Installed-package execution no longer depends on repository layout outside the Python package itself.
